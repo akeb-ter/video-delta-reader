@@ -1,0 +1,559 @@
+use serde::{Deserialize, Serialize};
+
+use crate::config::{DeltaProfile, DetailMode, round4};
+
+/// High-level visual change classification for a sampled frame or event.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangePattern {
+    Static,
+    Minor,
+    LocalEdit,
+    Scroll,
+    FullCut,
+}
+
+impl ChangePattern {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Minor => "minor",
+            Self::LocalEdit => "local_edit",
+            Self::Scroll => "scroll",
+            Self::FullCut => "full_cut",
+        }
+    }
+}
+
+/// Per-sampled-frame delta telemetry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FrameDeltaSample {
+    pub timestamp: f64,
+    pub motion_score: f64,
+    pub peak_tile_score: f64,
+    pub hist_distance: f64,
+    pub active_tile_fraction: f64,
+    pub pattern: ChangePattern,
+    pub changed_roi: Option<[f64; 4]>,
+    pub is_scene_cut: bool,
+}
+
+/// Aggregate delta pass output.
+#[derive(Clone, Debug)]
+pub struct DeltaAnalysis {
+    pub samples: Vec<FrameDeltaSample>,
+    pub total_frames: usize,
+    pub sample_fps: f64,
+}
+
+/// Stateful streaming delta analyzer using constant two-frame memory.
+pub struct DeltaAnalyzer {
+    profile: DeltaProfile,
+    detail: DetailMode,
+    sample_fps: f64,
+    frame_idx: usize,
+    prev_raw: Vec<u8>,
+    prev_proc: Vec<u8>,
+    curr_proc: Vec<u8>,
+    prev_hist: [f64; 64],
+    samples: Vec<FrameDeltaSample>,
+}
+
+impl DeltaAnalyzer {
+    /// Creates a new delta analyzer for a given profile, detail mode, and sample FPS.
+    pub fn new(profile: DeltaProfile, detail: DetailMode, sample_fps: f64) -> Self {
+        Self {
+            profile,
+            detail,
+            sample_fps,
+            frame_idx: 0,
+            prev_raw: Vec::new(),
+            prev_proc: Vec::new(),
+            curr_proc: Vec::new(),
+            prev_hist: [0.0; 64],
+            samples: Vec::new(),
+        }
+    }
+
+    /// Processes the next `width * height` grayscale frame.
+    pub fn push_frame(&mut self, raw_gray: &[u8]) {
+        let w = self.profile.analysis_width as usize;
+        let h = self.profile.analysis_height as usize;
+        debug_assert_eq!(raw_gray.len(), w * h);
+
+        let ts = round4(self.frame_idx as f64 / self.sample_fps.max(0.01));
+        self.curr_proc.resize(w * h, 0);
+        match self.detail {
+            DetailMode::Standard => self.curr_proc.copy_from_slice(raw_gray),
+            DetailMode::Edge => compute_sobel_edges(raw_gray, w, h, &mut self.curr_proc),
+        }
+
+        let curr_hist = compute_hist64(raw_gray);
+
+        if self.frame_idx == 0 {
+            self.samples.push(FrameDeltaSample {
+                timestamp: 0.0,
+                motion_score: 0.0,
+                peak_tile_score: 0.0,
+                hist_distance: 0.0,
+                active_tile_fraction: 0.0,
+                pattern: ChangePattern::Static,
+                changed_roi: None,
+                is_scene_cut: false,
+            });
+            self.prev_raw.resize(raw_gray.len(), 0);
+            self.prev_raw.copy_from_slice(raw_gray);
+            self.prev_proc.resize(self.curr_proc.len(), 0);
+            self.prev_proc.copy_from_slice(&self.curr_proc);
+            self.prev_hist = curr_hist;
+            self.frame_idx += 1;
+            return;
+        }
+
+        let hist_distance = hist_l1_distance(&self.prev_hist, &curr_hist);
+        let tile_stats = analyze_tiles(
+            &self.prev_proc,
+            &self.curr_proc,
+            w,
+            h,
+            self.profile.grid_cols as usize,
+            self.profile.grid_rows as usize,
+            self.profile.pixel_diff_threshold,
+            self.profile.tile_active_ratio,
+        );
+
+        let is_scene_cut = hist_distance >= self.profile.scene_cut_hist_threshold;
+        let pattern = if is_scene_cut {
+            ChangePattern::FullCut
+        } else if tile_stats.active_tile_fraction >= 0.35
+            && looks_like_vertical_scroll(&self.prev_raw, raw_gray, w, h)
+        {
+            ChangePattern::Scroll
+        } else if tile_stats.active_tile_fraction >= self.profile.motion_spike_ratio {
+            ChangePattern::FullCut
+        } else if tile_stats.peak_tile_score >= self.profile.local_edit_min_tile_delta
+            && tile_stats.active_tiles > 0
+        {
+            ChangePattern::LocalEdit
+        } else if tile_stats.motion_score >= 0.005 {
+            ChangePattern::Minor
+        } else {
+            ChangePattern::Static
+        };
+
+        let changed_roi = if is_scene_cut || matches!(pattern, ChangePattern::FullCut) {
+            Some([0.0, 0.0, 1.0, 1.0])
+        } else {
+            tile_stats.changed_roi
+        };
+
+        self.samples.push(FrameDeltaSample {
+            timestamp: ts,
+            motion_score: round4(tile_stats.motion_score),
+            peak_tile_score: round4(tile_stats.peak_tile_score),
+            hist_distance: round4(hist_distance),
+            active_tile_fraction: round4(tile_stats.active_tile_fraction),
+            pattern,
+            changed_roi,
+            is_scene_cut,
+        });
+
+        self.prev_raw.copy_from_slice(raw_gray);
+        self.prev_proc.copy_from_slice(&self.curr_proc);
+        self.prev_hist = curr_hist;
+        self.frame_idx += 1;
+    }
+
+    /// Consumes the analyzer and returns all collected delta telemetry.
+    pub fn finish(self) -> DeltaAnalysis {
+        let total_frames = self.samples.len();
+        DeltaAnalysis {
+            samples: self.samples,
+            total_frames,
+            sample_fps: self.sample_fps,
+        }
+    }
+}
+
+struct TileStats {
+    motion_score: f64,
+    peak_tile_score: f64,
+    active_tiles: usize,
+    active_tile_fraction: f64,
+    changed_roi: Option<[f64; 4]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_tiles(
+    prev: &[u8],
+    curr: &[u8],
+    w: usize,
+    h: usize,
+    cols: usize,
+    rows: usize,
+    pixel_diff_threshold: u8,
+    tile_active_ratio: f64,
+) -> TileStats {
+    let tile_w = (w / cols).max(1);
+    let tile_h = (h / rows).max(1);
+
+    let mut total_diff_sum: u64 = 0;
+    let mut peak_tile_score = 0.0f64;
+    let mut active_tiles = 0usize;
+    let mut min_tx = cols;
+    let mut min_ty = rows;
+    let mut max_tx = 0usize;
+    let mut max_ty = 0usize;
+
+    for ty in 0..rows {
+        let y0 = ty * tile_h;
+        let y1 = if ty + 1 == rows { h } else { (ty + 1) * tile_h };
+        for tx in 0..cols {
+            let x0 = tx * tile_w;
+            let x1 = if tx + 1 == cols { w } else { (tx + 1) * tile_w };
+
+            let mut tile_changed = 0usize;
+            let mut tile_diff_sum: u64 = 0;
+            let mut tile_pixels = 0usize;
+
+            for y in y0..y1 {
+                let row_off = y * w;
+                for x in x0..x1 {
+                    let idx = row_off + x;
+                    let d = prev[idx].abs_diff(curr[idx]);
+                    tile_diff_sum += u64::from(d);
+                    if d >= pixel_diff_threshold {
+                        tile_changed += 1;
+                    }
+                    tile_pixels += 1;
+                }
+            }
+
+            total_diff_sum += tile_diff_sum;
+            if tile_pixels == 0 {
+                continue;
+            }
+            let changed_frac = tile_changed as f64 / tile_pixels as f64;
+            let tile_mad = (tile_diff_sum as f64 / tile_pixels as f64) / 255.0;
+            let tile_score = changed_frac.max(tile_mad);
+            if tile_score > peak_tile_score {
+                peak_tile_score = tile_score;
+            }
+            if changed_frac >= tile_active_ratio {
+                active_tiles += 1;
+                min_tx = min_tx.min(tx);
+                min_ty = min_ty.min(ty);
+                max_tx = max_tx.max(tx);
+                max_ty = max_ty.max(ty);
+            }
+        }
+    }
+
+    let total_tiles = (cols * rows).max(1);
+    let total_pixels = (w * h).max(1);
+    let motion_score = (total_diff_sum as f64 / total_pixels as f64) / 255.0;
+    let active_tile_fraction = active_tiles as f64 / total_tiles as f64;
+
+    let changed_roi = if active_tiles > 0 {
+        let rx = (min_tx * tile_w) as f64 / w as f64;
+        let ry = (min_ty * tile_h) as f64 / h as f64;
+        let rx2 = if max_tx + 1 == cols {
+            1.0
+        } else {
+            ((max_tx + 1) * tile_w) as f64 / w as f64
+        };
+        let ry2 = if max_ty + 1 == rows {
+            1.0
+        } else {
+            ((max_ty + 1) * tile_h) as f64 / h as f64
+        };
+        Some([
+            round4(rx),
+            round4(ry),
+            round4((rx2 - rx).max(0.01)),
+            round4((ry2 - ry).max(0.01)),
+        ])
+    } else {
+        None
+    };
+
+    TileStats {
+        motion_score,
+        peak_tile_score,
+        active_tiles,
+        active_tile_fraction,
+        changed_roi,
+    }
+}
+
+/// Computes a 64-bin normalized luminance histogram.
+fn compute_hist64(gray: &[u8]) -> [f64; 64] {
+    let mut counts = [0u32; 64];
+    for &px in gray {
+        counts[(px >> 2) as usize] += 1;
+    }
+    let inv = 1.0 / (gray.len().max(1) as f64);
+    let mut hist = [0.0f64; 64];
+    for (dst, &cnt) in hist.iter_mut().zip(counts.iter()) {
+        *dst = f64::from(cnt) * inv;
+    }
+    hist
+}
+
+fn hist_l1_distance(a: &[f64; 64], b: &[f64; 64]) -> f64 {
+    let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
+    (0.5 * sum).clamp(0.0, 1.0)
+}
+
+/// Computes a 3x3 Sobel gradient magnitude buffer for `--detail edge`.
+fn compute_sobel_edges(src: &[u8], w: usize, h: usize, dst: &mut [u8]) {
+    dst.fill(0);
+    if w < 3 || h < 3 {
+        return;
+    }
+    for y in 1..(h - 1) {
+        let up = (y - 1) * w;
+        let mid = y * w;
+        let dn = (y + 1) * w;
+        for x in 1..(w - 1) {
+            let tl = i32::from(src[up + x - 1]);
+            let tc = i32::from(src[up + x]);
+            let tr = i32::from(src[up + x + 1]);
+            let ml = i32::from(src[mid + x - 1]);
+            let mr = i32::from(src[mid + x + 1]);
+            let bl = i32::from(src[dn + x - 1]);
+            let bc = i32::from(src[dn + x]);
+            let br = i32::from(src[dn + x + 1]);
+
+            let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+            let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+            let mag = (gx.abs() + gy.abs()) / 2;
+            dst[mid + x] = mag.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Checks if a broad change looks like vertical scrolling using shifted row-mean profiles.
+fn looks_like_vertical_scroll(prev: &[u8], curr: &[u8], w: usize, h: usize) -> bool {
+    if h < 32 || w == 0 {
+        return false;
+    }
+    let row_means = |buf: &[u8]| -> Vec<f64> {
+        (0..h)
+            .map(|y| {
+                let row = &buf[y * w..(y + 1) * w];
+                let sum: u64 = row.iter().map(|&p| u64::from(p)).sum();
+                sum as f64 / w as f64
+            })
+            .collect()
+    };
+
+    let p_rows = row_means(prev);
+    let c_rows = row_means(curr);
+
+    // Ignore top/bottom 12% (toolbars, window title bars, status bars).
+    let y_start = h / 8;
+    let y_end = h - h / 8;
+    let span = y_end.saturating_sub(y_start);
+    if span < 20 {
+        return false;
+    }
+
+    let unshifted: f64 = (y_start..y_end)
+        .map(|y| (p_rows[y] - c_rows[y]).abs())
+        .sum::<f64>()
+        / span as f64;
+    if unshifted < 1.5 {
+        return false;
+    }
+
+    let max_shift = (h / 5).min(36) as isize;
+    let mut best_shifted = f64::MAX;
+    for shift in -max_shift..=max_shift {
+        if shift.abs() < 4 {
+            continue;
+        }
+        let mut err = 0.0;
+        let mut count = 0usize;
+        for (y, &p_val) in p_rows.iter().enumerate().take(y_end).skip(y_start) {
+            let sy = y as isize + shift;
+            if sy >= y_start as isize && sy < y_end as isize {
+                err += (p_val - c_rows[sy as usize]).abs();
+                count += 1;
+            }
+        }
+        if count >= span / 2 {
+            best_shifted = best_shifted.min(err / count as f64);
+        }
+    }
+
+    best_shifted < unshifted * 0.55
+}
+
+/// Picks the first settled frame timestamp inside `[start_idx, end_idx]` once motion calms.
+pub fn pick_settled_timestamp(
+    samples: &[FrameDeltaSample],
+    start_idx: usize,
+    end_idx: usize,
+    settle_threshold: f64,
+) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let start = start_idx.min(samples.len() - 1);
+    let end = end_idx.min(samples.len() - 1).max(start);
+    for s in samples.iter().take(end + 1).skip(start + 1) {
+        if s.motion_score <= settle_threshold && s.peak_tile_score <= settle_threshold * 2.0 {
+            return s.timestamp;
+        }
+    }
+    // If motion stayed active throughout, pick the quietest frame after the start frame.
+    samples[start..=end]
+        .iter()
+        .min_by(|a, b| a.motion_score.total_cmp(&b.motion_score))
+        .map(|s| s.timestamp)
+        .unwrap_or(samples[start].timestamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blank_frame(val: u8) -> Vec<u8> {
+        vec![val; 320 * 180]
+    }
+
+    fn paint_rect(frame: &mut [u8], x0: usize, y0: usize, rw: usize, rh: usize, val: u8) {
+        for y in y0..(y0 + rh).min(180) {
+            for x in x0..(x0 + rw).min(320) {
+                frame[y * 320 + x] = val;
+            }
+        }
+    }
+
+    #[test]
+    fn static_frames_produce_zero_spikes() {
+        let mut analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        let frame = blank_frame(30);
+        for _ in 0..5 {
+            analyzer.push_frame(&frame);
+        }
+        let out = analyzer.finish();
+        assert_eq!(out.total_frames, 5);
+        assert!(
+            out.samples
+                .iter()
+                .all(|s| s.pattern == ChangePattern::Static && s.changed_roi.is_none())
+        );
+    }
+
+    #[test]
+    fn local_terminal_edit_pinpoints_changed_roi() {
+        let mut analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        let f0 = blank_frame(24);
+        let mut f1 = f0.clone();
+        // Edit bottom-right tile region (x: 160..240, y: 120..160)
+        paint_rect(&mut f1, 160, 120, 80, 40, 220);
+
+        analyzer.push_frame(&f0);
+        analyzer.push_frame(&f1);
+        let out = analyzer.finish();
+        let s = &out.samples[1];
+        assert_eq!(s.pattern, ChangePattern::LocalEdit);
+        let roi = s.changed_roi.unwrap();
+        assert!((roi[0] - 0.5).abs() < 0.05);
+        assert!((roi[1] - 0.6667).abs() < 0.06);
+        assert!(roi[2] >= 0.24 && roi[2] <= 0.32);
+        assert!(roi[3] >= 0.21 && roi[3] <= 0.30);
+    }
+
+    #[test]
+    fn hard_scene_cut_detected_by_histogram() {
+        let mut analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        let f0 = blank_frame(20);
+        let f1 = blank_frame(230);
+        analyzer.push_frame(&f0);
+        analyzer.push_frame(&f1);
+        let out = analyzer.finish();
+        assert!(out.samples[1].is_scene_cut);
+        assert_eq!(out.samples[1].pattern, ChangePattern::FullCut);
+    }
+
+    #[test]
+    fn vertical_scroll_classified_as_scroll() {
+        let mut analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        let mut f0 = blank_frame(28);
+        for band in (24..150).step_by(18) {
+            paint_rect(&mut f0, 30, band, 180, 5, 190);
+        }
+        // Shift content up by 10 pixels inside viewport.
+        let mut f1 = blank_frame(28);
+        for band in (24..150).step_by(18) {
+            paint_rect(&mut f1, 30, band - 10, 180, 5, 190);
+        }
+        analyzer.push_frame(&f0);
+        analyzer.push_frame(&f1);
+        let out = analyzer.finish();
+        assert_eq!(out.samples[1].pattern, ChangePattern::Scroll);
+    }
+
+    #[test]
+    fn edge_mode_catches_subtle_contrast_lines() {
+        let mut std_analyzer =
+            DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        let mut edge_analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Edge, 2.0);
+        let f0 = blank_frame(40);
+        let mut f1 = f0.clone();
+        // Subtle 10-level contrast code/border stripes (below standard 18-level pixel threshold).
+        for row in (62..78).step_by(2) {
+            paint_rect(&mut f1, 80, row, 20, 1, 50);
+        }
+
+        std_analyzer.push_frame(&f0);
+        std_analyzer.push_frame(&f1);
+        edge_analyzer.push_frame(&f0);
+        edge_analyzer.push_frame(&f1);
+
+        let std_out = std_analyzer.finish();
+        let edge_out = edge_analyzer.finish();
+        assert!(edge_out.samples[1].peak_tile_score > std_out.samples[1].peak_tile_score);
+        assert_eq!(edge_out.samples[1].pattern, ChangePattern::LocalEdit);
+    }
+
+    #[test]
+    fn settled_frame_picker_skips_active_motion() {
+        let samples = vec![
+            FrameDeltaSample {
+                timestamp: 0.0,
+                motion_score: 0.5,
+                peak_tile_score: 0.8,
+                hist_distance: 0.4,
+                active_tile_fraction: 0.8,
+                pattern: ChangePattern::FullCut,
+                changed_roi: Some([0.0, 0.0, 1.0, 1.0]),
+                is_scene_cut: true,
+            },
+            FrameDeltaSample {
+                timestamp: 0.5,
+                motion_score: 0.12,
+                peak_tile_score: 0.3,
+                hist_distance: 0.05,
+                active_tile_fraction: 0.2,
+                pattern: ChangePattern::LocalEdit,
+                changed_roi: None,
+                is_scene_cut: false,
+            },
+            FrameDeltaSample {
+                timestamp: 1.0,
+                motion_score: 0.005,
+                peak_tile_score: 0.01,
+                hist_distance: 0.002,
+                active_tile_fraction: 0.0,
+                pattern: ChangePattern::Static,
+                changed_roi: None,
+                is_scene_cut: false,
+            },
+        ];
+        assert_eq!(pick_settled_timestamp(&samples, 0, 2, 0.025), 1.0);
+    }
+}

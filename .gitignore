@@ -1,0 +1,11 @@
+/target/
+.vdr-cache/
+*.png
+*.mp4
+*.mkv
+*.mov
+*.webm
+!tests/fixtures/*.json
+benches/media/
+.DS_Store
+Thumbs.db

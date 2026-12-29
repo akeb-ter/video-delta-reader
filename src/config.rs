@@ -1,0 +1,328 @@
+use std::path::PathBuf;
+
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, VdrError};
+
+/// Current JSON Event Stream schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Default resolution caps for `vdr inspect`.
+pub const DEFAULT_FULL_FRAME_MAX_DIM: u32 = 1280;
+pub const DEFAULT_ROI_MAX_DIM: u32 = 1568;
+pub const DEFAULT_BUDGET_WARN: u32 = 5;
+pub const DEFAULT_MAX_TOKENS: usize = 2000;
+
+/// Visual pre-pass mode.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailMode {
+    /// 320x180 grayscale 16x9 tile-grid diff + luminance histogram cuts.
+    Standard,
+    /// Applies a 3x3 Sobel edge filter before tile diffing for subtle UI/text highlights.
+    Edge,
+}
+
+impl DetailMode {
+    /// Canonical lowercase identifier for JSON & cache keys.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+/// Granularity level returned by `vdr index`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexLevel {
+    Chapters,
+    Scenes,
+    Events,
+}
+
+impl IndexLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chapters => "chapters",
+            Self::Scenes => "scenes",
+            Self::Events => "events",
+        }
+    }
+}
+
+/// Output mode for `vdr inspect`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectFormat {
+    Json,
+    Path,
+    Base64,
+}
+
+/// Delta analysis tuning tuned for coding tutorials & screen recordings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeltaProfile {
+    pub analysis_width: u32,
+    pub analysis_height: u32,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub pixel_diff_threshold: u8,
+    pub tile_active_ratio: f64,
+    pub scene_cut_hist_threshold: f64,
+    pub motion_spike_ratio: f64,
+    pub local_edit_min_tile_delta: f64,
+    pub settle_delta_threshold: f64,
+}
+
+impl Default for DeltaProfile {
+    fn default() -> Self {
+        Self {
+            analysis_width: 320,
+            analysis_height: 180,
+            grid_cols: 16,
+            grid_rows: 9,
+            pixel_diff_threshold: 18,
+            tile_active_ratio: 0.04,
+            scene_cut_hist_threshold: 0.28,
+            motion_spike_ratio: 0.35,
+            local_edit_min_tile_delta: 0.05,
+            settle_delta_threshold: 0.025,
+        }
+    }
+}
+
+/// Normalized ROI (`0.0..=1.0`) in `[x, y, w, h]` format.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedRoi {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Exact integer pixel rectangle in source image coordinates.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl NormalizedRoi {
+    /// Parses `x,y,w,h` normalized coordinates (`0.0..=1.0`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let parts = parse_four_numbers::<f64>(raw, "normalized ROI (x,y,w,h in 0.0..=1.0)")?;
+        let roi = Self {
+            x: parts[0],
+            y: parts[1],
+            w: parts[2],
+            h: parts[3],
+        };
+        roi.validate()?;
+        Ok(roi)
+    }
+
+    /// Validates that coordinates are finite and represent a non-empty box inside `[0, 1]`.
+    pub fn validate(self) -> Result<()> {
+        let vals = [self.x, self.y, self.w, self.h];
+        if vals.iter().any(|v| !v.is_finite()) {
+            return Err(VdrError::InvalidRoi("coordinates must be finite".into()));
+        }
+        if self.x < 0.0 || self.x >= 1.0 || self.y < 0.0 || self.y >= 1.0 {
+            return Err(VdrError::InvalidRoi("x and y must be in [0.0, 1.0)".into()));
+        }
+        if self.w <= 0.0 || self.h <= 0.0 || self.w > 1.0 || self.h > 1.0 {
+            return Err(VdrError::InvalidRoi("w and h must be in (0.0, 1.0]".into()));
+        }
+        Ok(())
+    }
+
+    /// Converts normalized coordinates to clamped pixel bounds against `(img_w, img_h)`.
+    pub fn to_pixel_rect(self, img_w: u32, img_h: u32) -> Result<PixelRect> {
+        self.validate()?;
+        if img_w == 0 || img_h == 0 {
+            return Err(VdrError::InvalidRoi("image has zero dimension".into()));
+        }
+        let x = ((self.x * img_w as f64).floor() as u32).min(img_w - 1);
+        let y = ((self.y * img_h as f64).floor() as u32).min(img_h - 1);
+        let w = ((self.w * img_w as f64).ceil() as u32)
+            .max(1)
+            .min(img_w - x);
+        let h = ((self.h * img_h as f64).ceil() as u32)
+            .max(1)
+            .min(img_h - y);
+        Ok(PixelRect { x, y, w, h })
+    }
+
+    /// Serializes as `[x, y, w, h]` rounded to 4 decimals for compact JSON.
+    pub fn to_array(self) -> [f64; 4] {
+        [
+            round4(self.x),
+            round4(self.y),
+            round4(self.w),
+            round4(self.h),
+        ]
+    }
+}
+
+impl PixelRect {
+    /// Parses `x,y,w,h` integer pixel coordinates.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let parts = parse_four_numbers::<u32>(raw, "pixel ROI (x,y,w,h)")?;
+        if parts[2] == 0 || parts[3] == 0 {
+            return Err(VdrError::InvalidRoi("w and h must be >= 1".into()));
+        }
+        Ok(Self {
+            x: parts[0],
+            y: parts[1],
+            w: parts[2],
+            h: parts[3],
+        })
+    }
+
+    /// Clamps a raw pixel rectangle to source dimensions.
+    pub fn clamp_to(self, img_w: u32, img_h: u32) -> Result<Self> {
+        if img_w == 0 || img_h == 0 || self.x >= img_w || self.y >= img_h {
+            return Err(VdrError::InvalidRoi(format!(
+                "pixel ROI ({},{},{},{}) starts outside {}x{} frame",
+                self.x, self.y, self.w, self.h, img_w, img_h
+            )));
+        }
+        Ok(Self {
+            x: self.x,
+            y: self.y,
+            w: self.w.min(img_w - self.x),
+            h: self.h.min(img_h - self.y),
+        })
+    }
+}
+
+fn parse_four_numbers<T: std::str::FromStr>(raw: &str, label: &str) -> Result<[T; 4]> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(VdrError::InvalidRoi(format!(
+            "expected 4 comma-separated values for {label}, got '{raw}'"
+        )));
+    }
+    let a = parts[0]
+        .parse::<T>()
+        .map_err(|_| VdrError::InvalidRoi(format!("invalid first value in '{raw}'")))?;
+    let b = parts[1]
+        .parse::<T>()
+        .map_err(|_| VdrError::InvalidRoi(format!("invalid second value in '{raw}'")))?;
+    let c = parts[2]
+        .parse::<T>()
+        .map_err(|_| VdrError::InvalidRoi(format!("invalid third value in '{raw}'")))?;
+    let d = parts[3]
+        .parse::<T>()
+        .map_err(|_| VdrError::InvalidRoi(format!("invalid fourth value in '{raw}'")))?;
+    Ok([a, b, c, d])
+}
+
+/// Configuration for `vdr index`.
+#[derive(Clone, Debug)]
+pub struct IndexConfig {
+    pub sample_fps: f64,
+    pub detail: DetailMode,
+    pub level: IndexLevel,
+    pub start_sec: Option<f64>,
+    pub end_sec: Option<f64>,
+    pub max_tokens: usize,
+    pub no_audio: bool,
+    pub whisper_model: Option<String>,
+    pub transcript_file: Option<PathBuf>,
+    pub ocr_cmd: Option<String>,
+    pub no_cache: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub ffprobe_path: Option<PathBuf>,
+    pub profile: DeltaProfile,
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            sample_fps: 2.0,
+            detail: DetailMode::Standard,
+            level: IndexLevel::Scenes,
+            start_sec: None,
+            end_sec: None,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            no_audio: false,
+            whisper_model: None,
+            transcript_file: None,
+            ocr_cmd: None,
+            no_cache: false,
+            cache_dir: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            profile: DeltaProfile::default(),
+        }
+    }
+}
+
+/// Configuration for `vdr inspect`.
+#[derive(Clone, Debug)]
+pub struct InspectConfig {
+    pub time_sec: f64,
+    pub roi: Option<NormalizedRoi>,
+    pub roi_px: Option<PixelRect>,
+    pub max_dim: Option<u32>,
+    pub out_path: Option<PathBuf>,
+    pub format: InspectFormat,
+    pub budget_warn: u32,
+    pub cache_dir: Option<PathBuf>,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub ffprobe_path: Option<PathBuf>,
+}
+
+/// Rounds floating-point telemetry cleanly to 4 decimal places.
+pub fn round4(val: f64) -> f64 {
+    (val * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_roi_parses_and_converts() {
+        let roi = NormalizedRoi::parse("0.25, 0.5, 0.5, 0.25").unwrap();
+        let px = roi.to_pixel_rect(1920, 1080).unwrap();
+        assert_eq!(
+            px,
+            PixelRect {
+                x: 480,
+                y: 540,
+                w: 960,
+                h: 270
+            }
+        );
+    }
+
+    #[test]
+    fn normalized_roi_clamps_near_edge() {
+        let roi = NormalizedRoi::parse("0.9,0.9,0.5,0.5").unwrap();
+        let px = roi.to_pixel_rect(100, 100).unwrap();
+        assert_eq!(
+            px,
+            PixelRect {
+                x: 90,
+                y: 90,
+                w: 10,
+                h: 10
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_roi_rejected() {
+        assert!(NormalizedRoi::parse("1.0,0.0,0.2,0.2").is_err());
+        assert!(NormalizedRoi::parse("0.0,0.0,0.0,0.2").is_err());
+        assert!(PixelRect::parse("10,10,0,20").is_err());
+    }
+}

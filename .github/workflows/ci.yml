@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+          "$([Environment]::GetEnvironmentVariable('ChocolateyInstall'))\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify FFmpeg & Python
+        run: ffmpeg -version && ffprobe -version
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Benchmark smoke test
+        shell: pwsh
+        run: |
+          $bin = if ($IsWindows) { "target/release/vdr.exe" } else { "target/release/vdr" }
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "vdr_ci_smoke.mp4"
+          ffmpeg -y -f lavfi -i "color=c=#1e1e2e:s=1920x1080:d=4,fps=30" -f lavfi -i "anullsrc=r=16000:cl=mono" -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac $tmp
+          python benches/token_compare.py --video $tmp --vdr-bin $bin
+          Remove-Item $tmp -ErrorAction SilentlyContinue
+
+  whisper-feature-check:
+    name: whisper-feature-check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: whisper-check
+
+      - name: Install Whisper C++ build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev build-essential
+
+      - name: Cargo check with whisper feature
+        run: cargo check --all-targets --features whisper

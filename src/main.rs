@@ -1,0 +1,267 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+
+use video_delta_reader::cache::{cache_stats, clear_cache, resolve_cache_dir};
+use video_delta_reader::config::{
+    DEFAULT_BUDGET_WARN, DEFAULT_MAX_TOKENS, DeltaProfile, DetailMode, IndexConfig, IndexLevel,
+    InspectConfig, InspectFormat, NormalizedRoi, PixelRect,
+};
+use video_delta_reader::error::Result;
+use video_delta_reader::{check_environment, index_video, inspect_frame};
+
+#[derive(Parser)]
+#[command(
+    name = "vdr",
+    version,
+    about = "Video Delta Reader — Temporal Delta Compression + Zoom-On-Demand for LLM agents"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run zero-token delta/audio pre-pass and emit a compact JSON timeline.
+    Index(IndexArgs),
+    /// Fast-seek to a timestamp and extract a cropped/capped PNG frame.
+    Inspect(InspectArgs),
+    /// Check system prerequisites (ffmpeg, ffprobe, yt-dlp, whisper, cache).
+    Doctor(DoctorArgs),
+    /// Inspect or clear the local vdr cache.
+    Cache(CacheArgs),
+}
+
+#[derive(Args)]
+struct IndexArgs {
+    /// Local video file path or http(s):// URL (requires yt-dlp for URLs).
+    input: String,
+
+    /// Frame sampling rate for the delta pre-pass.
+    #[arg(long, default_value_t = 2.0)]
+    sample_fps: f64,
+
+    /// Visual analysis mode ('standard' or 'edge' Sobel filter).
+    #[arg(long, value_enum, default_value_t = DetailMode::Standard)]
+    detail: DetailMode,
+
+    /// Granularity level ('chapters', 'scenes', or 'events').
+    #[arg(long, value_enum, default_value_t = IndexLevel::Scenes)]
+    level: IndexLevel,
+
+    /// Window start timestamp in seconds.
+    #[arg(long)]
+    start: Option<f64>,
+
+    /// Window end timestamp in seconds.
+    #[arg(long)]
+    end: Option<f64>,
+
+    /// Soft token ceiling triggering auto-downgrade to coarser hierarchy.
+    #[arg(long, default_value_t = DEFAULT_MAX_TOKENS)]
+    max_tokens: usize,
+
+    /// Skip audio RMS and speech processing.
+    #[arg(long)]
+    no_audio: bool,
+
+    /// Optional Whisper GGML model (tiny.en, tiny, base.en, base; requires --features whisper).
+    #[arg(long)]
+    whisper_model: Option<String>,
+
+    /// Optional .srt or .vtt transcript file to align with scenes.
+    #[arg(long)]
+    transcript_file: Option<PathBuf>,
+
+    /// Optional external OCR CLI binary invoked on settled keyframes (`<cmd> <png>`).
+    #[arg(long)]
+    ocr_cmd: Option<String>,
+
+    /// Bypass cache read/write for this run.
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Override OS cache directory.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+
+    /// Override ffmpeg binary path.
+    #[arg(long)]
+    ffmpeg_path: Option<PathBuf>,
+
+    /// Override ffprobe binary path.
+    #[arg(long)]
+    ffprobe_path: Option<PathBuf>,
+
+    /// Pretty-print JSON output (compact single-line by default for token efficiency).
+    #[arg(long)]
+    pretty: bool,
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    /// Local video file path or http(s):// URL.
+    input: String,
+
+    /// Timestamp in seconds to extract.
+    #[arg(long)]
+    time: f64,
+
+    /// Normalized ROI crop `x,y,w,h` in 0.0..1.0 (matches `changed_roi` directly).
+    #[arg(long, conflicts_with = "roi_px")]
+    roi: Option<String>,
+
+    /// Raw pixel ROI crop `x,y,w,h`.
+    #[arg(long, conflicts_with = "roi")]
+    roi_px: Option<String>,
+
+    /// Max long-edge dimension in pixels (defaults: 1280 full, 1568 ROI; 0 disables scaling).
+    #[arg(long)]
+    max_dim: Option<u32>,
+
+    /// Destination PNG file path (defaults to `<cache_dir>/frames/...`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Output format: json metadata, bare file path, or json+base64 PNG.
+    #[arg(long, value_enum, default_value_t = InspectFormat::Json)]
+    format: InspectFormat,
+
+    /// Soft warning threshold for inspect calls per video (0 disables warning).
+    #[arg(long, default_value_t = DEFAULT_BUDGET_WARN)]
+    budget_warn: u32,
+
+    /// Override OS cache directory.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+
+    /// Override ffmpeg binary path.
+    #[arg(long)]
+    ffmpeg_path: Option<PathBuf>,
+
+    /// Override ffprobe binary path.
+    #[arg(long)]
+    ffprobe_path: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    ffmpeg_path: Option<PathBuf>,
+    #[arg(long)]
+    ffprobe_path: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CacheArgs {
+    #[command(subcommand)]
+    action: CacheAction,
+    #[arg(long, global = true)]
+    cache_dir: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Print resolved cache directory path.
+    Path,
+    /// Show cached file counts and total size.
+    List,
+    /// Delete cached indexes, frames, and state.
+    Clear {
+        /// Also delete downloaded URL videos and Whisper models.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Index(args) => {
+            let cfg = IndexConfig {
+                sample_fps: args.sample_fps,
+                detail: args.detail,
+                level: args.level,
+                start_sec: args.start,
+                end_sec: args.end,
+                max_tokens: args.max_tokens,
+                no_audio: args.no_audio,
+                whisper_model: args.whisper_model,
+                transcript_file: args.transcript_file,
+                ocr_cmd: args.ocr_cmd,
+                no_cache: args.no_cache,
+                cache_dir: args.cache_dir,
+                ffmpeg_path: args.ffmpeg_path,
+                ffprobe_path: args.ffprobe_path,
+                profile: DeltaProfile::default(),
+            };
+            let resp = index_video(&args.input, &cfg)?;
+            let out = if args.pretty {
+                serde_json::to_string_pretty(&resp)?
+            } else {
+                serde_json::to_string(&resp)?
+            };
+            println!("{out}");
+        }
+        Commands::Inspect(args) => {
+            let roi = args.roi.as_deref().map(NormalizedRoi::parse).transpose()?;
+            let roi_px = args.roi_px.as_deref().map(PixelRect::parse).transpose()?;
+            let cfg = InspectConfig {
+                time_sec: args.time,
+                roi,
+                roi_px,
+                max_dim: args.max_dim,
+                out_path: args.out,
+                format: args.format,
+                budget_warn: args.budget_warn,
+                cache_dir: args.cache_dir,
+                ffmpeg_path: args.ffmpeg_path,
+                ffprobe_path: args.ffprobe_path,
+            };
+            let out = inspect_frame(&args.input, &cfg)?;
+            match args.format {
+                InspectFormat::Path => println!("{}", out.output_path),
+                InspectFormat::Json | InspectFormat::Base64 => {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
+        }
+        Commands::Doctor(args) => {
+            let report = check_environment(
+                args.ffmpeg_path.as_deref(),
+                args.ffprobe_path.as_deref(),
+                args.cache_dir.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Cache(args) => {
+            let dir = resolve_cache_dir(args.cache_dir.as_deref())?;
+            match args.action {
+                CacheAction::Path => println!("{}", dir.display()),
+                CacheAction::List => {
+                    let stats = cache_stats(&dir)?;
+                    println!("{}", serde_json::to_string_pretty(&stats)?);
+                }
+                CacheAction::Clear { all } => {
+                    clear_cache(&dir, all)?;
+                    println!("cleared cache at {}", dir.display());
+                }
+            }
+        }
+    }
+    Ok(())
+}

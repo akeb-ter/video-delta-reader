@@ -1,0 +1,21 @@
+{
+  "name": "coding_tutorial_template",
+  "category": "coding_tutorial",
+  "description": "Ground-truth QA and timestamp recall template for coding tutorials and terminal screen recordings.",
+  "questions": [
+    {
+      "id": "q1_initial_file",
+      "prompt": "At what timestamp does the presenter introduce or edit the first terminal/code block?",
+      "expected_ts": 4.0,
+      "tolerance_sec": 1.5,
+      "must_include": ["4"]
+    },
+    {
+      "id": "q2_scene_switch",
+      "prompt": "When does the screen switch to the next major view or slide?",
+      "expected_ts": 8.0,
+      "tolerance_sec": 1.5,
+      "must_include": ["8"]
+    }
+  ]
+}
