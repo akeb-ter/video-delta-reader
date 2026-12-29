@@ -126,6 +126,7 @@ impl DeltaAnalyzer {
         let pattern = if is_scene_cut {
             ChangePattern::FullCut
         } else if tile_stats.active_tile_fraction >= 0.35
+            && hist_distance < 0.22
             && looks_like_vertical_scroll(&self.prev_raw, raw_gray, w, h)
         {
             ChangePattern::Scroll
@@ -457,7 +458,7 @@ fn looks_like_vertical_scroll(prev: &[u8], curr: &[u8], w: usize, h: usize) -> b
         }
     }
 
-    best_shifted < unshifted * 0.55
+    best_shifted < unshifted * 0.45
 }
 
 /// Picks the first settled frame timestamp inside `[start_idx, end_idx]` once motion calms.
@@ -625,5 +626,18 @@ mod tests {
             },
         ];
         assert_eq!(pick_settled_timestamp(&samples, 0, 2, 0.025), 1.0);
+    }
+
+    #[test]
+    fn cinema_pan_with_palette_shift_not_flagged_as_scroll() {
+        let mut a = blank_frame(30);
+        paint_rect(&mut a, 0, 40, 320, 40, 200);
+        let mut b = blank_frame(90);
+        paint_rect(&mut b, 0, 52, 320, 40, 210);
+        let mut analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        analyzer.push_frame(&a);
+        analyzer.push_frame(&b);
+        let out = analyzer.finish();
+        assert_ne!(out.samples[1].pattern, ChangePattern::Scroll);
     }
 }

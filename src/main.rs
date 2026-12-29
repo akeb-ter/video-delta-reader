@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use video_delta_reader::cache::{cache_stats, clear_cache, resolve_cache_dir};
 use video_delta_reader::config::{
     DEFAULT_BUDGET_WARN, DEFAULT_MAX_TOKENS, DeltaProfile, DetailMode, IndexConfig, IndexLevel,
-    InspectConfig, InspectFormat, NormalizedRoi, PixelRect,
+    InspectConfig, InspectFormat, NormalizedRoi, PixelRect, VideoProfilePreset,
 };
 use video_delta_reader::error::Result;
 use video_delta_reader::{check_environment, index_video, inspect_frame};
@@ -47,6 +47,10 @@ struct IndexArgs {
     #[arg(long, value_enum, default_value_t = DetailMode::Standard)]
     detail: DetailMode,
 
+    /// Video content preset ('auto', 'screen', 'talking', or 'action').
+    #[arg(long, value_enum, default_value_t = VideoProfilePreset::Auto)]
+    profile: VideoProfilePreset,
+
     /// Granularity level ('chapters', 'scenes', or 'events').
     #[arg(long, value_enum, default_value_t = IndexLevel::Scenes)]
     level: IndexLevel,
@@ -71,9 +75,17 @@ struct IndexArgs {
     #[arg(long)]
     no_subs: bool,
 
+    /// Subtitle language(s) for remote URLs ('auto' prefers en + video native language, or pass e.g. 'ja,en').
+    #[arg(long, default_value = "auto")]
+    sub_lang: String,
+
     /// Optional Whisper GGML model (tiny.en, tiny, base.en, base; requires --features whisper).
     #[arg(long)]
     whisper_model: Option<String>,
+
+    /// Optional Whisper language code (e.g. 'en', 'es', 'ja'; omit for auto-detect on multilingual models).
+    #[arg(long)]
+    whisper_lang: Option<String>,
 
     /// Optional .srt or .vtt transcript file to align with scenes.
     #[arg(long)]
@@ -110,12 +122,20 @@ struct InspectArgs {
     input: String,
 
     /// Single timestamp in seconds to extract.
-    #[arg(long, required_unless_present = "times")]
+    #[arg(long, required_unless_present_any = ["times", "auto"])]
     time: Option<f64>,
 
     /// Comma-separated timestamps (e.g. `12.5,45.0,88.5`) to pack into one collage image.
     #[arg(long, value_delimiter = ',')]
     times: Vec<f64>,
+
+    /// Automatically pick up to `--max-tiles` diverse settled scene keyframes into 1 storyboard collage.
+    #[arg(long)]
+    auto: bool,
+
+    /// Maximum tiles included in `--auto` storyboard collage (1..=6).
+    #[arg(long, default_value_t = 6)]
+    max_tiles: usize,
 
     /// Normalized ROI crop `x,y,w,h` in 0.0..1.0 (matches `changed_roi` directly).
     #[arg(long, conflicts_with = "roi_px")]
@@ -211,13 +231,16 @@ fn run() -> Result<()> {
             let cfg = IndexConfig {
                 sample_fps: args.sample_fps,
                 detail: args.detail,
+                profile_preset: args.profile,
                 level: args.level,
                 start_sec: args.start,
                 end_sec: args.end,
                 max_tokens: args.max_tokens,
                 no_audio: args.no_audio,
                 no_subs: args.no_subs,
+                sub_lang: args.sub_lang,
                 whisper_model: args.whisper_model,
+                whisper_lang: args.whisper_lang,
                 transcript_file: args.transcript_file,
                 ocr_cmd: args.ocr,
                 no_cache: args.no_cache,
@@ -252,6 +275,8 @@ fn run() -> Result<()> {
                 rois,
                 roi_px,
                 collage: args.collage,
+                auto_storyboard: args.auto,
+                max_tiles: args.max_tiles,
                 max_dim: args.max_dim,
                 out_path: args.out,
                 format: args.format,

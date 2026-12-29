@@ -65,7 +65,8 @@ pub fn ensure_model(model_name: &str, cache_dir: &Path) -> Result<PathBuf> {
         .map_err(|e| VdrError::Whisper(format!("download failed: {e}")))?;
 
     let tmp = models_dir.join(format!("{}.{}.tmp", spec.filename, std::process::id()));
-    let mut reader = resp.into_reader();
+    let mut body = resp.into_body();
+    let mut reader = body.as_reader();
     let mut file = std::fs::File::create(&tmp)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -109,9 +110,10 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Transcribes 16 kHz mono f32 PCM samples using `whisper-rs`.
+/// Transcribes 16 kHz mono f32 PCM samples using `whisper-rs` (`lang = None` auto-detects on multilingual models).
 pub fn transcribe_pcm(
     model_name: &str,
+    lang: Option<&str>,
     pcm: &[f32],
     cache_dir: &Path,
 ) -> Result<Vec<TranscriptSegment>> {
@@ -134,8 +136,14 @@ pub fn transcribe_pcm(
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    if model_name.ends_with(".en") {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8)) as i32;
+    params.set_n_threads(threads);
+    if let Some(code) = lang {
+        params.set_language(Some(code));
+    } else if model_name.ends_with(".en") {
         params.set_language(Some("en"));
+    } else {
+        params.set_language(None);
     }
 
     state

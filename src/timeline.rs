@@ -2,12 +2,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{AudioAnalysis, audio_peak_in_span, transcript_in_span};
-use crate::config::{IndexConfig, IndexLevel, SCHEMA_VERSION, round4};
+use crate::audio::{
+    AudioAnalysis, AudioTag, audio_peak_in_span, classify_audio_span, dominant_audio_class,
+    transcript_in_span,
+};
+use crate::config::{IndexConfig, IndexLevel, SCHEMA_VERSION, VideoProfilePreset, round4};
 use crate::delta::{ChangePattern, DeltaAnalysis, FrameDeltaSample, pick_settled_timestamp};
 use crate::error::Result;
 use crate::ffmpeg::{ToolPaths, VideoMeta};
-use crate::ocr::extract_ocr_snippet;
+use crate::ocr::extract_ocr_batch;
 
 /// Compact JSON Event Stream response returned by `vdr index`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +30,7 @@ pub struct IndexMeta {
     pub fps: f64,
     pub sample_fps: f64,
     pub detail_mode: String,
+    pub detected_profile: String,
     pub level: IndexLevel,
     pub requested_level: IndexLevel,
     pub auto_downgraded: bool,
@@ -51,6 +55,8 @@ pub struct AudioSummary {
     pub has_audio: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_class: Option<AudioTag>,
     pub transcript_source: String,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub silence_spans: Vec<[f64; 2]>,
@@ -73,6 +79,8 @@ pub struct TimelineEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_peak_db: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_tag: Option<AudioTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_snippet: Option<String>,
@@ -90,6 +98,7 @@ pub struct CachedIndex {
     pub fps: f64,
     pub sample_fps: f64,
     pub detail_mode: String,
+    pub detected_profile: String,
     pub audio: AudioSummary,
     pub events: Vec<TimelineEvent>,
     pub scenes: Vec<TimelineEvent>,
@@ -112,6 +121,15 @@ pub fn build_cached_index(
         delta.samples.len() as f64 / delta.sample_fps.max(0.01)
     };
 
+    let audio_class = dominant_audio_class(&audio.windows);
+    let detected_profile =
+        resolve_effective_profile(cfg.profile_preset, delta, effective_duration, audio_class);
+    let min_scene_sec = match detected_profile.as_str() {
+        "action" => 2.0,
+        "talking" => 2.5,
+        _ => 0.0,
+    };
+
     let events = build_events(
         &delta.samples,
         effective_duration,
@@ -125,24 +143,32 @@ pub fn build_cached_index(
         delta.sample_fps,
         audio,
         cfg.profile.settle_delta_threshold,
+        min_scene_sec,
     );
 
     if let Some(ocr_cmd) = &cfg.ocr_cmd {
-        for scene in &mut scenes {
-            let roi_px = scene.changed_roi.and_then(|arr| {
-                crate::config::NormalizedRoi {
-                    x: arr[0],
-                    y: arr[1],
-                    w: arr[2],
-                    h: arr[3],
+        let targets: Vec<(usize, f64, Option<crate::config::PixelRect>)> = scenes
+            .iter()
+            .enumerate()
+            .map(|(idx, scene)| {
+                let roi_px = scene.changed_roi.and_then(|arr| {
+                    crate::config::NormalizedRoi {
+                        x: arr[0],
+                        y: arr[1],
+                        w: arr[2],
+                        h: arr[3],
+                    }
+                    .to_pixel_rect(video_meta.width, video_meta.height)
+                    .ok()
+                });
+                (idx, scene.suggested_ts, roi_px)
+            })
+            .collect();
+        if let Ok(results) = extract_ocr_batch(tools, video_path, &targets, ocr_cmd) {
+            for (idx, snippet) in results {
+                if let Some(scene) = scenes.get_mut(idx) {
+                    scene.ocr_snippet = snippet;
                 }
-                .to_pixel_rect(video_meta.width, video_meta.height)
-                .ok()
-            });
-            if let Ok(Some(snippet)) =
-                extract_ocr_snippet(tools, video_path, scene.suggested_ts, roi_px, ocr_cmd)
-            {
-                scene.ocr_snippet = Some(snippet);
             }
         }
     }
@@ -157,9 +183,11 @@ pub fn build_cached_index(
         fps: round4(video_meta.fps),
         sample_fps: round4(delta.sample_fps),
         detail_mode: cfg.detail.as_str().to_string(),
+        detected_profile,
         audio: AudioSummary {
             has_audio: audio.has_audio,
             peak_db: audio.peak_db,
+            audio_class,
             transcript_source: audio.transcript_source.clone(),
             silence_spans: compact_silence_spans(&audio.silence_spans),
         },
@@ -270,6 +298,7 @@ fn assemble_response(
             fps: cached.fps,
             sample_fps: cached.sample_fps,
             detail_mode: cached.detail_mode.clone(),
+            detected_profile: cached.detected_profile.clone(),
             level,
             requested_level,
             auto_downgraded,
@@ -400,6 +429,7 @@ fn build_events(
 
         let note = build_event_note(event_type, peak_tile, audio, start, end);
 
+        let is_final = end_idx + 1 == samples.len();
         events.push(TimelineEvent {
             id: next_id,
             start,
@@ -411,7 +441,8 @@ fn build_events(
             changed_roi: union_roi,
             suggested_ts,
             audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
-            transcript: transcript_in_span(&audio.segments, start, end),
+            audio_tag: classify_audio_span(&audio.windows, start, end),
+            transcript: transcript_in_span(&audio.segments, start, end, is_final),
             ocr_snippet: None,
             note,
         });
@@ -423,12 +454,47 @@ fn build_events(
     events
 }
 
+fn resolve_effective_profile(
+    preset: VideoProfilePreset,
+    delta: &DeltaAnalysis,
+    duration: f64,
+    audio_class: Option<AudioTag>,
+) -> String {
+    if preset != VideoProfilePreset::Auto {
+        return preset.as_str().to_string();
+    }
+    if delta.samples.is_empty() || duration <= 0.0 {
+        return "screen".to_string();
+    }
+    let cuts = delta.samples.iter().filter(|s| s.is_scene_cut).count() as f64;
+    let cuts_per_min = cuts / (duration / 60.0).max(0.1);
+    let mean_motion =
+        delta.samples.iter().map(|s| s.motion_score).sum::<f64>() / delta.samples.len() as f64;
+    let local_edit_frac = delta
+        .samples
+        .iter()
+        .filter(|s| s.pattern == ChangePattern::LocalEdit)
+        .count() as f64
+        / delta.samples.len() as f64;
+
+    if cuts_per_min >= 5.0 || mean_motion >= 0.04 {
+        "action".to_string()
+    } else if mean_motion < 0.01 && local_edit_frac >= 0.08 {
+        "screen".to_string()
+    } else if audio_class == Some(AudioTag::Speech) && cuts_per_min < 2.5 {
+        "talking".to_string()
+    } else {
+        "screen".to_string()
+    }
+}
+
 fn build_scenes(
     samples: &[FrameDeltaSample],
     duration: f64,
     sample_fps: f64,
     audio: &AudioAnalysis,
     settle_threshold: f64,
+    min_scene_sec: f64,
 ) -> Vec<TimelineEvent> {
     if samples.is_empty() {
         return Vec::new();
@@ -469,10 +535,26 @@ fn build_scenes(
                 .iter()
                 .max_by(|a, b| a.peak_tile_score.total_cmp(&b.peak_tile_score))
                 .unwrap_or(&samples[scene_start_idx]);
-            let union_roi = slice
-                .iter()
-                .filter_map(|x| x.changed_roi)
-                .reduce(merge_rois);
+            // For localized edit scenes, prefer tight local-edit ROIs instead of whole-scene unions
+            // that get polluted by a single entrance transition.
+            let changed_roi = if dominant.pattern == ChangePattern::LocalEdit {
+                slice
+                    .iter()
+                    .filter(|x| !x.is_scene_cut && x.pattern == ChangePattern::LocalEdit)
+                    .filter_map(|x| x.changed_roi)
+                    .reduce(merge_rois)
+                    .or_else(|| {
+                        slice
+                            .iter()
+                            .filter_map(|x| x.changed_roi)
+                            .reduce(merge_rois)
+                    })
+            } else {
+                slice
+                    .iter()
+                    .filter_map(|x| x.changed_roi)
+                    .reduce(merge_rois)
+            };
 
             // Pick the settled frame right after the strongest edit/cut inside the scene.
             let anchor_offset = slice
@@ -493,7 +575,7 @@ fn build_scenes(
             } else {
                 "scene"
             };
-            let _ = dt; // dt reserved for future edge alignment
+            let _ = dt;
 
             scenes.push(TimelineEvent {
                 id: next_id,
@@ -503,10 +585,11 @@ fn build_scenes(
                 motion_score: round4(mean_motion),
                 peak_tile_score: round4(peak_tile),
                 change_pattern: dominant.pattern,
-                changed_roi: union_roi,
+                changed_roi,
                 suggested_ts,
                 audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
-                transcript: transcript_in_span(&audio.segments, start, end),
+                audio_tag: classify_audio_span(&audio.windows, start, end),
+                transcript: transcript_in_span(&audio.segments, start, end, is_end),
                 ocr_snippet: None,
                 note: build_event_note(event_type, peak_tile, audio, start, end),
             });
@@ -516,7 +599,49 @@ fn build_scenes(
         }
     }
 
-    scenes
+    if min_scene_sec > 0.0 {
+        coalesce_short_scenes(scenes, min_scene_sec, audio)
+    } else {
+        scenes
+    }
+}
+
+fn coalesce_short_scenes(
+    raw: Vec<TimelineEvent>,
+    min_sec: f64,
+    audio: &AudioAnalysis,
+) -> Vec<TimelineEvent> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    let mut merged: Vec<TimelineEvent> = Vec::with_capacity(raw.len());
+    for sc in raw {
+        if let Some(prev) = merged.last_mut()
+            && (prev.end - prev.start) < min_sec
+        {
+            let d_prev = (prev.end - prev.start).max(0.1);
+            let d_sc = (sc.end - sc.start).max(0.1);
+            prev.motion_score =
+                round4((prev.motion_score * d_prev + sc.motion_score * d_sc) / (d_prev + d_sc));
+            if sc.peak_tile_score >= prev.peak_tile_score {
+                prev.peak_tile_score = sc.peak_tile_score;
+                prev.suggested_ts = sc.suggested_ts;
+                prev.change_pattern = sc.change_pattern;
+                prev.changed_roi = sc.changed_roi;
+            }
+            prev.end = sc.end;
+            prev.audio_peak_db = audio_peak_in_span(&audio.windows, prev.start, prev.end);
+            prev.audio_tag = classify_audio_span(&audio.windows, prev.start, prev.end);
+            continue;
+        }
+        merged.push(sc);
+    }
+    let total = merged.len();
+    for (idx, sc) in merged.iter_mut().enumerate() {
+        sc.id = idx + 1;
+        sc.transcript = transcript_in_span(&audio.segments, sc.start, sc.end, idx + 1 == total);
+    }
+    merged
 }
 
 fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<TimelineEvent> {
@@ -562,14 +687,15 @@ fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<Timeli
                 .filter_map(|s| s.changed_roi)
                 .reduce(merge_rois);
 
-            let transcript_preview = transcript_in_span(&audio.segments, start, end).map(|t| {
-                if t.chars().count() > 220 {
-                    let prefix: String = t.chars().take(217).collect();
-                    format!("{prefix}...")
-                } else {
-                    t
-                }
-            });
+            let transcript_preview =
+                transcript_in_span(&audio.segments, start, end, is_end).map(|t| {
+                    if t.chars().count() > 220 {
+                        let prefix: String = t.chars().take(217).collect();
+                        format!("{prefix}...")
+                    } else {
+                        t
+                    }
+                });
 
             chapters.push(TimelineEvent {
                 id: next_id,
@@ -582,6 +708,7 @@ fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<Timeli
                 changed_roi: union_roi,
                 suggested_ts: best_scene.suggested_ts,
                 audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
+                audio_tag: classify_audio_span(&audio.windows, start, end),
                 transcript: transcript_preview,
                 ocr_snippet: None,
                 note: Some(format!(

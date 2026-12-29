@@ -19,12 +19,12 @@ use crate::cache::{
     compute_index_cache_key, fast_file_fingerprint, read_cached_json, resolve_cache_dir,
     write_cached_json,
 };
-use crate::config::IndexConfig;
+use crate::config::{DeltaProfile, IndexConfig};
 use crate::delta::DeltaAnalyzer;
 use crate::error::{Result, VdrError};
 use crate::ffmpeg::{DoctorReport, GrayFrameReader, ToolPaths, probe_video, run_doctor};
 use crate::inspect::InspectOutput;
-use crate::source::resolve_source_with_options;
+use crate::source::resolve_source_full;
 use crate::timeline::{CachedIndex, VideoIndexResponse, build_cached_index, project_index};
 
 /// Runs or retrieves the cached pre-pass timeline index for a local file or `http(s)://` URL.
@@ -45,7 +45,7 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
 
     let cache_dir = resolve_cache_dir(cfg.cache_dir.as_deref())?;
     let want_subs = !cfg.no_subs && cfg.transcript_file.is_none() && !cfg.no_audio;
-    let source = resolve_source_with_options(input, &cache_dir, want_subs)?;
+    let source = resolve_source_full(input, &cache_dir, want_subs, &cfg.sub_lang)?;
     let file_fp = fast_file_fingerprint(&source.local_path)?;
     let cache_key = compute_index_cache_key(&file_fp, cfg)?;
 
@@ -57,15 +57,20 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
 
     let tools = ToolPaths::discover(cfg.ffmpeg_path.as_deref(), cfg.ffprobe_path.as_deref())?;
     let meta = probe_video(&tools, &source.local_path)?;
+    let eff_profile = if meta.width > 0 && meta.height > 0 {
+        DeltaProfile::for_video(meta.width, meta.height, cfg.profile_preset)
+    } else {
+        cfg.profile.clone()
+    };
 
     let mut frame_reader = GrayFrameReader::open(
         &tools,
         &source.local_path,
         cfg.sample_fps,
-        cfg.profile.analysis_width,
-        cfg.profile.analysis_height,
+        eff_profile.analysis_width,
+        eff_profile.analysis_height,
     )?;
-    let mut analyzer = DeltaAnalyzer::new(cfg.profile.clone(), cfg.detail, cfg.sample_fps);
+    let mut analyzer = DeltaAnalyzer::new(eff_profile.clone(), cfg.detail, cfg.sample_fps);
     let mut frame_buf = Vec::new();
     while frame_reader.next_frame(&mut frame_buf)? {
         analyzer.push_frame(&frame_buf);
@@ -80,12 +85,14 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
         &cache_dir,
         source.subtitle_path.as_deref(),
     )?;
+    let mut eff_cfg = cfg.clone();
+    eff_cfg.profile = eff_profile;
     let cached = build_cached_index(
         &source.display_name,
         &meta,
         &delta,
         &audio,
-        cfg,
+        &eff_cfg,
         &tools,
         &source.local_path,
     )?;

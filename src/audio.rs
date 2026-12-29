@@ -11,13 +11,38 @@ const WINDOW_SAMPLES: usize = 8_000; // 0.5s RMS windows
 const SILENCE_DB_THRESHOLD: f64 = -40.0;
 const MIN_SILENCE_SEC: f64 = 1.5;
 
-/// One 0.5-second audio energy measurement.
+/// High-level audio classification for a scene or whole track.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTag {
+    Silent,
+    Speech,
+    Music,
+    Sfx,
+}
+
+impl AudioTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Silent => "silent",
+            Self::Speech => "speech",
+            Self::Music => "music",
+            Self::Sfx => "sfx",
+        }
+    }
+}
+
+/// One 0.5-second audio energy and spectral-proxy measurement.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AudioWindow {
     pub start: f64,
     pub end: f64,
     pub rms_db: f64,
     pub peak_db: f64,
+    #[serde(default)]
+    pub zcr_hz: f64,
+    #[serde(default)]
+    pub crest_db: f64,
 }
 
 /// Time-aligned transcript segment.
@@ -89,13 +114,15 @@ pub fn analyze_audio(
         sample_cursor += chunk.len();
         let end = round4(sample_cursor as f64 / SAMPLE_RATE as f64);
 
-        let (rms_db, peak_db) = compute_window_db(&chunk);
+        let (rms_db, peak_db, zcr_hz, crest_db) = compute_window_metrics(&chunk);
         global_peak_db = Some(global_peak_db.map_or(peak_db, |g| g.max(peak_db)));
         windows.push(AudioWindow {
             start,
             end,
             rms_db,
             peak_db,
+            zcr_hz,
+            crest_db,
         });
 
         if collect_whisper_pcm {
@@ -108,7 +135,12 @@ pub fn analyze_audio(
     let (transcript_source, segments) = if let Some((src, segs)) = file_segments {
         (src, segs)
     } else if let Some(model_name) = &cfg.whisper_model {
-        transcribe_with_whisper(model_name, &whisper_pcm, cache_dir)?
+        transcribe_with_whisper(
+            model_name,
+            &whisper_pcm,
+            cache_dir,
+            cfg.whisper_lang.as_deref(),
+        )?
     } else {
         ("none".into(), Vec::new())
     };
@@ -128,8 +160,9 @@ fn transcribe_with_whisper(
     model_name: &str,
     pcm: &[f32],
     cache_dir: &Path,
+    whisper_lang: Option<&str>,
 ) -> Result<(String, Vec<TranscriptSegment>)> {
-    let segs = crate::whisper::transcribe_pcm(model_name, pcm, cache_dir)?;
+    let segs = crate::whisper::transcribe_pcm(model_name, whisper_lang, pcm, cache_dir)?;
     Ok((format!("whisper:{model_name}"), segs))
 }
 
@@ -138,6 +171,7 @@ fn transcribe_with_whisper(
     model_name: &str,
     _pcm: &[f32],
     _cache_dir: &Path,
+    _whisper_lang: Option<&str>,
 ) -> Result<(String, Vec<TranscriptSegment>)> {
     Err(VdrError::Whisper(format!(
         "--whisper-model '{model_name}' requested, but vdr was built without `--features whisper`.\nRebuild with `cargo build --release --features whisper` or pass `--transcript-file <subtitles.srt|vtt>`."
@@ -146,18 +180,103 @@ fn transcribe_with_whisper(
 
 /// Computes `(rms_db, peak_db)` for a slice of signed 16-bit PCM samples.
 pub fn compute_window_db(samples: &[i16]) -> (f64, f64) {
+    let (rms, peak, _, _) = compute_window_metrics(samples);
+    (rms, peak)
+}
+
+/// Computes `(rms_db, peak_db, zcr_hz, crest_db)` in a single pass over 16 kHz PCM samples.
+pub fn compute_window_metrics(samples: &[i16]) -> (f64, f64, f64, f64) {
     if samples.is_empty() {
-        return (-96.0, -96.0);
+        return (-96.0, -96.0, 0.0, 0.0);
     }
     let mut sum_sq = 0.0f64;
     let mut peak = 0.0f64;
+    let mut crossings = 0usize;
+    let mut prev_pos = samples[0] >= 0;
     for &s in samples {
         let norm = f64::from(s) / 32768.0;
         sum_sq += norm * norm;
         peak = peak.max(norm.abs());
+        let pos = s >= 0;
+        if pos != prev_pos {
+            crossings += 1;
+            prev_pos = pos;
+        }
     }
     let rms = (sum_sq / samples.len() as f64).sqrt();
-    (round4(linear_to_db(rms)), round4(linear_to_db(peak)))
+    let rms_db = round4(linear_to_db(rms));
+    let peak_db = round4(linear_to_db(peak));
+    let duration = samples.len() as f64 / SAMPLE_RATE as f64;
+    let zcr_hz = round4(if duration > 0.0 {
+        crossings as f64 / (2.0 * duration)
+    } else {
+        0.0
+    });
+    let crest_db = round4((peak_db - rms_db).max(0.0));
+    (rms_db, peak_db, zcr_hz, crest_db)
+}
+
+/// Classifies audio activity across windows overlapping `[start, end]`.
+pub fn classify_audio_span(windows: &[AudioWindow], start: f64, end: f64) -> Option<AudioTag> {
+    let span: Vec<&AudioWindow> = windows
+        .iter()
+        .filter(|w| {
+            if end > start {
+                w.end > start && w.start < end
+            } else {
+                w.end >= start && w.start <= end
+            }
+        })
+        .collect();
+    if span.is_empty() {
+        return None;
+    }
+    let active: Vec<&&AudioWindow> = span
+        .iter()
+        .filter(|w| w.rms_db > SILENCE_DB_THRESHOLD)
+        .collect();
+    if active.is_empty() {
+        return Some(AudioTag::Silent);
+    }
+    let active_frac = active.len() as f64 / span.len() as f64;
+    let max_crest = active
+        .iter()
+        .map(|w| w.crest_db)
+        .max_by(f64::total_cmp)
+        .unwrap_or(0.0);
+    let max_peak = active
+        .iter()
+        .map(|w| w.peak_db)
+        .max_by(f64::total_cmp)
+        .unwrap_or(-96.0);
+
+    if max_crest >= 18.0 && max_peak >= -12.0 && active_frac < 0.45 {
+        return Some(AudioTag::Sfx);
+    }
+
+    let mean_rms = active.iter().map(|w| w.rms_db).sum::<f64>() / active.len() as f64;
+    let rms_var = active
+        .iter()
+        .map(|w| {
+            let d = w.rms_db - mean_rms;
+            d * d
+        })
+        .sum::<f64>()
+        / active.len() as f64;
+    let rms_std = rms_var.sqrt();
+
+    if (rms_std >= 3.5 || active_frac < 0.85) && active.iter().any(|w| w.zcr_hz <= 3500.0) {
+        Some(AudioTag::Speech)
+    } else {
+        Some(AudioTag::Music)
+    }
+}
+
+/// Returns the dominant audio classification for the full recording.
+pub fn dominant_audio_class(windows: &[AudioWindow]) -> Option<AudioTag> {
+    let start = windows.first().map_or(0.0, |w| w.start);
+    let end = windows.last().map_or(0.0, |w| w.end);
+    classify_audio_span(windows, start, end)
 }
 
 fn linear_to_db(amp: f64) -> f64 {
@@ -207,11 +326,20 @@ pub fn audio_peak_in_span(windows: &[AudioWindow], start: f64, end: f64) -> Opti
         .max_by(f64::total_cmp)
 }
 
-/// Joins transcript segments overlapping `[start, end]`.
-pub fn transcript_in_span(segments: &[TranscriptSegment], start: f64, end: f64) -> Option<String> {
+/// Assigns transcript segments cleanly by cue midpoint inside `[start, end)` so
+/// phrases straddling scene cuts are not repeated across adjacent scenes.
+pub fn transcript_in_span(
+    segments: &[TranscriptSegment],
+    start: f64,
+    end: f64,
+    is_final_span: bool,
+) -> Option<String> {
     let joined: Vec<&str> = segments
         .iter()
-        .filter(|s| s.end > start && s.start < end)
+        .filter(|s| {
+            let mid = 0.5 * (s.start + s.end);
+            mid >= start && (mid < end || (is_final_span && mid <= end + 0.5))
+        })
         .map(|s| s.text.trim())
         .filter(|t| !t.is_empty())
         .collect();
@@ -397,28 +525,51 @@ mod tests {
                 end: 0.5,
                 rms_db: -12.0,
                 peak_db: -8.0,
+                zcr_hz: 600.0,
+                crest_db: 4.0,
             },
             AudioWindow {
                 start: 0.5,
                 end: 1.0,
                 rms_db: -50.0,
                 peak_db: -48.0,
+                zcr_hz: 0.0,
+                crest_db: 2.0,
             },
             AudioWindow {
                 start: 1.0,
                 end: 1.5,
                 rms_db: -52.0,
                 peak_db: -49.0,
+                zcr_hz: 0.0,
+                crest_db: 3.0,
             },
             AudioWindow {
                 start: 1.5,
                 end: 2.0,
                 rms_db: -55.0,
                 peak_db: -50.0,
+                zcr_hz: 0.0,
+                crest_db: 5.0,
             },
         ];
         let spans = detect_silence_spans(&windows, -40.0, 1.5);
         assert_eq!(spans, vec![[0.5, 2.0]]);
+        assert_eq!(
+            classify_audio_span(&windows, 0.5, 2.0),
+            Some(AudioTag::Silent)
+        );
+
+        let segs = vec![TranscriptSegment {
+            start: 1.8,
+            end: 2.4,
+            text: "Boundary phrase".into(),
+        }];
+        assert_eq!(transcript_in_span(&segs, 0.0, 2.0, false), None);
+        assert_eq!(
+            transcript_in_span(&segs, 2.0, 4.0, true).as_deref(),
+            Some("Boundary phrase")
+        );
     }
 
     #[test]

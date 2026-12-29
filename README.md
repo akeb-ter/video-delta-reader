@@ -6,9 +6,9 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
 
 `vdr` replaces brute-force frame dumping with a **zero-token Rust pre-pass** + **targeted ROI frame inspection**, optimized first for **coding tutorials and screen recordings**:
 
-1. **Local Pre-Pass (`vdr index`, 0 API tokens)**: Decodes downscaled `320×180` grayscale frames via `ffmpeg`, computes `16×9` tile-grid deltas + luminance histogram cuts + optional Sobel edge diffs + streaming PCM RMS energy, and emits a compact JSON Event Stream with settled timestamps (`suggested_ts`) and normalized `changed_roi` bounding boxes.
+1. **Local Pre-Pass (`vdr index`, 0 API tokens)**: Decodes aspect-preserving grayscale frames via `ffmpeg` (`320×180` landscape, `180×320` portrait), classifies video profiles (`auto|screen|talking|action`), suppresses flicker & false cinema scrolls, classifies audio (`speech|music|sfx|silent`), fetches multilingual subtitles (`--sub-lang`), and emits a compact JSON Event Stream.
 2. **Stage 1 — Index Read (~300–1,500 text tokens)**: The LLM reads the timeline (`chapters` → `scenes` → `events` with automatic token-budget protection for 1–3 hour videos).
-3. **Stage 2 — Zoom-On-Demand (`vdr inspect`)**: The LLM inspects only 3–5 targeted moments, passing `changed_roi` directly into `--roi` so full frames stay capped at 720p (`1280`px) while code/terminal crops stay crisp at native resolution (up to `1568`px).
+3. **Stage 2 — Zoom-On-Demand (`vdr inspect`)**: Run `vdr inspect --auto` on non-text/action videos for a 6-tile diverse storyboard collage in 1 image, or inspect exact `changed_roi` crops via `--times ... --collage` / `--roi`.
 
 ---
 
@@ -73,7 +73,10 @@ vdr index tutorial.mp4 --detail edge --ocr auto --transcript-file tutorial.vtt
 # 3. Drill down into a specific window of a 2-hour recording
 vdr index long_workshop.mp4 --level events --start 1200 --end 1380
 
-# 4. Pack 3 targeted ROI crops into one labeled Stage-2 collage image
+# 4. Zero-timestamp visual storyboard for silent/action/cooking/vlog videos
+vdr inspect clip.mp4 --auto
+
+# 5. Pack 3 targeted ROI crops into one labeled Stage-2 collage image
 vdr inspect tutorial.mp4 --times 12.5,42.5,89.0 --rois "0.5,0.6,0.5,0.4;0,0.2,0.9,0.35;0,0,1,1" --collage
 
 # 5. Cache management
@@ -98,8 +101,9 @@ Add `--rubric benches/rubrics/example_coding_tutorial.json` (and optionally `--r
 ## Roadmap
 
 - **v0.1.0**: Lean Rust CLI (`index`, `inspect`, `doctor`, `cache`), `SKILL.md`, OS cache, `yt-dlp` URL support, optional `whisper-rs`, and CI/CD release matrix ([archived benchmark](docs/reports/v0.1.0-youtube-benchmark.md)).
-- **v0.2.0 (Current)**: `--ocr auto` (`tesseract` / Windows WinRT OCR / macOS Vision), `--collage` multi-ROI frame packing, cursor-jitter ROI filtering, index token compression, automatic YouTube subtitle fetching + rolling `.vtt` deduplication, and non-HLS stream resilience.
-- **v0.3.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
+- **v0.2.0**: `--ocr auto` (`tesseract` / Windows WinRT OCR / macOS Vision), `--collage` multi-ROI frame packing, cursor-jitter ROI filtering, index token compression, automatic YouTube subtitle fetching + rolling `.vtt` deduplication, and non-HLS stream resilience.
+- **v0.3.0 (Current)**: Universal video support (`--profile auto|screen|talking|action`, portrait `9:16` Shorts grids, anti-flicker smoothing, strict scroll gating), `vdr inspect --auto` storyboard collage, batched Windows OCR, exact midpoint subtitle attribution, `--sub-lang` multilingual captions, and pure-Rust `audio_tag` (`speech`/`music`/`sfx`/`silent`) + Whisper upgrades.
+- **v0.4.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
 
 ## License
 

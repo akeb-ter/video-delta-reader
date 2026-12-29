@@ -6,13 +6,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::{bump_inspect_count, fast_file_fingerprint, resolve_cache_dir};
 use crate::config::{
-    DEFAULT_FULL_FRAME_MAX_DIM, DEFAULT_ROI_MAX_DIM, InspectConfig, InspectFormat, PixelRect,
+    DEFAULT_FULL_FRAME_MAX_DIM, DEFAULT_ROI_MAX_DIM, IndexConfig, IndexLevel, InspectConfig,
+    InspectFormat, NormalizedRoi, PixelRect,
 };
 use crate::error::{Result, VdrError};
 use crate::ffmpeg::{
     ToolPaths, decode_single_frame_image, extract_single_frame_png, pack_collage_png, probe_video,
 };
 use crate::source::resolve_source_with_options;
+use crate::timeline::TimelineEvent;
 
 /// Metadata for a single tile inside a `--collage` inspect image.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,13 +46,35 @@ pub struct InspectOutput {
     pub budget_warning: Option<String>,
 }
 
-/// Extracts a high-res frame, ROI crop, or multi-timestamp ROI collage with guardrails.
+/// Extracts a high-res frame, ROI crop, multi-timestamp collage, or `--auto` storyboard.
 pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> {
-    let times: Vec<f64> = if cfg.times_sec.is_empty() {
-        vec![cfg.time_sec]
+    let cache_dir = resolve_cache_dir(cfg.cache_dir.as_deref())?;
+    let source = resolve_source_with_options(input, &cache_dir, false)?;
+    let tools = ToolPaths::discover(cfg.ffmpeg_path.as_deref(), cfg.ffprobe_path.as_deref())?;
+    let meta = probe_video(&tools, &source.local_path)?;
+
+    let (times, auto_rois): (Vec<f64>, Vec<Option<NormalizedRoi>>) = if cfg.auto_storyboard {
+        let max_tiles = cfg.max_tiles.clamp(1, 6);
+        let idx_cfg = IndexConfig {
+            level: IndexLevel::Scenes,
+            no_subs: true,
+            cache_dir: cfg.cache_dir.clone(),
+            ffmpeg_path: cfg.ffmpeg_path.clone(),
+            ffprobe_path: cfg.ffprobe_path.clone(),
+            ..Default::default()
+        };
+        let index = crate::index_video(input, &idx_cfg)?;
+        let picked =
+            pick_auto_storyboard_targets(&index.events, index.meta.duration_sec, max_tiles);
+        let ts = picked.iter().map(|(t, _)| *t).collect();
+        let rs = picked.into_iter().map(|(_, r)| r).collect();
+        (ts, rs)
+    } else if cfg.times_sec.is_empty() {
+        (vec![cfg.time_sec], vec![cfg.roi])
     } else {
-        cfg.times_sec.clone()
+        (cfg.times_sec.clone(), Vec::new())
     };
+
     if times.len() > 6 {
         return Err(VdrError::InvalidInput(format!(
             "collage inspect supports at most 6 timestamps per call, got {}",
@@ -63,14 +87,6 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
                 "--time / --times must be non-negative finite numbers, got {t}"
             )));
         }
-    }
-
-    let cache_dir = resolve_cache_dir(cfg.cache_dir.as_deref())?;
-    let source = resolve_source_with_options(input, &cache_dir, false)?;
-    let tools = ToolPaths::discover(cfg.ffmpeg_path.as_deref(), cfg.ffprobe_path.as_deref())?;
-    let meta = probe_video(&tools, &source.local_path)?;
-
-    for &t in &times {
         if meta.duration_sec > 0.0 && t > meta.duration_sec + 0.5 {
             return Err(VdrError::InvalidInput(format!(
                 "requested timestamp {t:.3}s exceeds video duration {:.3}s",
@@ -79,7 +95,7 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         }
     }
 
-    let is_collage = cfg.collage || times.len() > 1;
+    let is_collage = cfg.auto_storyboard || cfg.collage || times.len() > 1;
     let file_fp = fast_file_fingerprint(&source.local_path)?;
 
     let (encoded, primary_roi_px, collage_items, default_name, max_dim, primary_ts) = if is_collage
@@ -88,7 +104,12 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         let mut items_meta = Vec::with_capacity(times.len());
         let mut any_roi = false;
         for (idx, &ts) in times.iter().enumerate() {
-            let item_roi = if let Some(norm) = cfg.rois.get(idx).copied().or(cfg.roi) {
+            let norm_opt = if cfg.auto_storyboard {
+                auto_rois.get(idx).copied().flatten().or(cfg.roi)
+            } else {
+                cfg.rois.get(idx).copied().or(cfg.roi)
+            };
+            let item_roi = if let Some(norm) = norm_opt {
                 any_roi = true;
                 Some(norm.to_pixel_rect(meta.width, meta.height)?)
             } else if let Some(px) = cfg.roi_px {
@@ -204,6 +225,54 @@ fn default_frame_path(
     Ok(dir.join(format!("{prefix}_{ts_ms}ms_{roi_tag}.png")))
 }
 
+/// Picks up to `max_tiles` temporally diverse, settled scene keyframes across the video
+/// for zero-guesswork visual overview of general/non-text recordings.
+pub fn pick_auto_storyboard_targets(
+    events: &[TimelineEvent],
+    duration_sec: f64,
+    max_tiles: usize,
+) -> Vec<(f64, Option<NormalizedRoi>)> {
+    let limit = max_tiles.clamp(1, 6);
+    if events.is_empty() {
+        return vec![((duration_sec * 0.25).max(0.0), None)];
+    }
+    if events.len() <= limit {
+        return events.iter().map(|e| (e.suggested_ts, None)).collect();
+    }
+
+    let mut chosen: Vec<usize> = vec![0];
+    let norm_dur = duration_sec.max(1.0);
+    while chosen.len() < limit {
+        let mut best_idx = None;
+        let mut best_score = -1.0f64;
+        for (i, ev) in events.iter().enumerate() {
+            if chosen.contains(&i) {
+                continue;
+            }
+            let min_dist = chosen
+                .iter()
+                .map(|&c| (ev.suggested_ts - events[c].suggested_ts).abs() / norm_dur)
+                .min_by(f64::total_cmp)
+                .unwrap_or(0.0);
+            let salience = 0.3 + ev.peak_tile_score.min(1.0) * 0.7;
+            let score = min_dist * salience;
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(i);
+            }
+        }
+        match best_idx {
+            Some(idx) => chosen.push(idx),
+            None => break,
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+        .into_iter()
+        .map(|i| (events[i].suggested_ts, None))
+        .collect()
+}
+
 fn default_collage_path(
     cache_dir: &std::path::Path,
     source_id: &str,
@@ -239,6 +308,8 @@ mod tests {
             rois: Vec::new(),
             roi_px: None,
             collage: false,
+            auto_storyboard: false,
+            max_tiles: 6,
             max_dim: None,
             out_path: None,
             format: InspectFormat::Json,

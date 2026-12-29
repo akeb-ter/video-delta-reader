@@ -16,7 +16,7 @@ pub struct ResolvedSource {
 
 /// Validates and resolves a local path or `http(s)://` URL into a local media file.
 pub fn resolve_source(input: &str, cache_dir: &Path) -> Result<ResolvedSource> {
-    resolve_source_with_options(input, cache_dir, true)
+    resolve_source_full(input, cache_dir, true, "auto")
 }
 
 /// Validates and resolves a media source, optionally fetching subtitles for remote URLs.
@@ -24,6 +24,16 @@ pub fn resolve_source_with_options(
     input: &str,
     cache_dir: &Path,
     fetch_subs: bool,
+) -> Result<ResolvedSource> {
+    resolve_source_full(input, cache_dir, fetch_subs, "auto")
+}
+
+/// Validates and resolves a media source with explicit subtitle language (`auto` or codes).
+pub fn resolve_source_full(
+    input: &str,
+    cache_dir: &Path,
+    fetch_subs: bool,
+    sub_lang: &str,
 ) -> Result<ResolvedSource> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -33,7 +43,7 @@ pub fn resolve_source_with_options(
     }
 
     if is_http_url(trimmed) {
-        return resolve_remote_url(trimmed, cache_dir, fetch_subs);
+        return resolve_remote_url(trimmed, cache_dir, fetch_subs, sub_lang);
     }
 
     if trimmed.contains("://") {
@@ -73,20 +83,27 @@ pub fn is_http_url(input: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-fn resolve_remote_url(url: &str, cache_dir: &Path, fetch_subs: bool) -> Result<ResolvedSource> {
+fn resolve_remote_url(
+    url: &str,
+    cache_dir: &Path,
+    fetch_subs: bool,
+    sub_lang: &str,
+) -> Result<ResolvedSource> {
     validate_remote_url(url)?;
     let url_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
     let media_dir = cache_dir.join("media");
     std::fs::create_dir_all(&media_dir)?;
 
+    let lang_spec = normalize_sub_lang_spec(sub_lang);
+
     if let Some(existing) = find_cached_media(&media_dir, &url_hash)? {
         let mut subtitle_path = if fetch_subs {
-            find_cached_subtitle(&media_dir, &url_hash)?
+            find_cached_subtitle(&media_dir, &url_hash, sub_lang)?
         } else {
             None
         };
         if fetch_subs && subtitle_path.is_none() {
-            subtitle_path = try_fetch_remote_subtitles(&media_dir, &url_hash, url);
+            subtitle_path = try_fetch_remote_subtitles(&media_dir, &url_hash, url, sub_lang);
         }
         return Ok(ResolvedSource {
             local_path: existing,
@@ -99,7 +116,8 @@ fn resolve_remote_url(url: &str, cache_dir: &Path, fetch_subs: bool) -> Result<R
 
     let yt_dlp = resolve_binary("yt-dlp", None)?;
     let output_template = media_dir.join(format!("{url_hash}.%(ext)s"));
-    let args = build_yt_dlp_args(&output_template, url, fetch_subs);
+    // Always download media independently so subtitle rate-limits (e.g. HTTP 429) never abort indexing.
+    let args = build_yt_dlp_args_with_lang(&output_template, url, false, &lang_spec);
     let out = Command::new(&yt_dlp).args(&args).output()?;
 
     if !out.status.success() {
@@ -115,11 +133,14 @@ fn resolve_remote_url(url: &str, cache_dir: &Path, fetch_subs: bool) -> Result<R
             "yt-dlp completed but no cached media file matched prefix '{url_hash}'"
         ))
     })?;
-    let subtitle_path = if fetch_subs {
-        find_cached_subtitle(&media_dir, &url_hash)?
+    let mut subtitle_path = if fetch_subs {
+        find_cached_subtitle(&media_dir, &url_hash, sub_lang)?
     } else {
         None
     };
+    if fetch_subs && subtitle_path.is_none() {
+        subtitle_path = try_fetch_remote_subtitles(&media_dir, &url_hash, url, sub_lang);
+    }
 
     Ok(ResolvedSource {
         local_path: downloaded,
@@ -130,9 +151,53 @@ fn resolve_remote_url(url: &str, cache_dir: &Path, fetch_subs: bool) -> Result<R
     })
 }
 
-fn try_fetch_remote_subtitles(media_dir: &Path, url_hash: &str, url: &str) -> Option<PathBuf> {
+fn normalize_sub_lang_spec(sub_lang: &str) -> String {
+    let trimmed = sub_lang.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        // Keep wildcard requests minimal to avoid YouTube timedtext HTTP 429 rate-limits.
+        "en".to_string()
+    } else {
+        trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn probe_remote_native_language(yt_dlp: &Path, url: &str) -> Option<String> {
+    let out = Command::new(yt_dlp)
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "--print",
+            "%(language)s",
+            "--",
+            url,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let lang = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if lang.is_empty() || lang.eq_ignore_ascii_case("none") || lang.eq_ignore_ascii_case("na") {
+        None
+    } else {
+        Some(lang)
+    }
+}
+
+fn try_fetch_remote_subtitles(
+    media_dir: &Path,
+    url_hash: &str,
+    url: &str,
+    sub_lang: &str,
+) -> Option<PathBuf> {
     let yt_dlp = resolve_binary("yt-dlp", None).ok()?;
     let output_template = media_dir.join(format!("{url_hash}.%(ext)s"));
+    let lang_spec = normalize_sub_lang_spec(sub_lang);
     let args = vec![
         "--no-playlist".to_string(),
         "--no-exec".to_string(),
@@ -143,7 +208,7 @@ fn try_fetch_remote_subtitles(media_dir: &Path, url_hash: &str, url: &str) -> Op
         "--write-auto-sub".to_string(),
         "--write-sub".to_string(),
         "--sub-lang".to_string(),
-        "en".to_string(),
+        lang_spec,
         "--sub-format".to_string(),
         "vtt".to_string(),
         "-o".to_string(),
@@ -151,8 +216,29 @@ fn try_fetch_remote_subtitles(media_dir: &Path, url_hash: &str, url: &str) -> Op
         "--".to_string(),
         url.to_string(),
     ];
-    let _ = Command::new(yt_dlp).args(&args).output();
-    find_cached_subtitle(media_dir, url_hash).ok().flatten()
+    let sub_out = Command::new(&yt_dlp).args(&args).output();
+    if let Ok(o) = &sub_out
+        && !o.status.success()
+    {
+        let msg = String::from_utf8_lossy(&o.stderr);
+        if !msg.trim().is_empty() {
+            eprintln!("[vdr] subtitle fetch non-fatal warning: {}", msg.trim());
+        }
+    }
+    let found = find_cached_subtitle(media_dir, url_hash, sub_lang)
+        .ok()
+        .flatten();
+    if found.is_some() {
+        return found;
+    }
+    if sub_lang.eq_ignore_ascii_case("auto")
+        && let Some(native_lang) = probe_remote_native_language(&yt_dlp, url)
+        && !native_lang.to_ascii_lowercase().starts_with("en")
+    {
+        let native_prefix = native_lang.split('-').next().unwrap_or(&native_lang);
+        return try_fetch_remote_subtitles(media_dir, url_hash, url, native_prefix);
+    }
+    None
 }
 
 /// Validates URL safety before invoking `yt-dlp`.
@@ -170,9 +256,19 @@ pub fn validate_remote_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Builds hardened `yt-dlp` CLI arguments using English/`en.*` subtitles by default.
+pub fn build_yt_dlp_args(output_template: &Path, url: &str, fetch_subs: bool) -> Vec<String> {
+    build_yt_dlp_args_with_lang(output_template, url, fetch_subs, "en.*,en,en-orig")
+}
+
 /// Builds hardened `yt-dlp` CLI arguments (`--no-playlist`, `--no-exec`, `--` before URL)
 /// preferring non-HLS streams first to avoid fragmented `.m3u8` stalls.
-pub fn build_yt_dlp_args(output_template: &Path, url: &str, fetch_subs: bool) -> Vec<String> {
+pub fn build_yt_dlp_args_with_lang(
+    output_template: &Path,
+    url: &str,
+    fetch_subs: bool,
+    sub_lang_spec: &str,
+) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_string(),
         "--no-exec".to_string(),
@@ -191,7 +287,7 @@ pub fn build_yt_dlp_args(output_template: &Path, url: &str, fetch_subs: bool) ->
             "--write-auto-sub".to_string(),
             "--write-sub".to_string(),
             "--sub-lang".to_string(),
-            "en".to_string(),
+            sub_lang_spec.to_string(),
             "--sub-format".to_string(),
             "vtt".to_string(),
         ]);
@@ -229,10 +325,16 @@ fn find_cached_media(media_dir: &Path, prefix: &str) -> Result<Option<PathBuf>> 
     Ok(None)
 }
 
-fn find_cached_subtitle(media_dir: &Path, prefix: &str) -> Result<Option<PathBuf>> {
+fn find_cached_subtitle(media_dir: &Path, prefix: &str, sub_lang: &str) -> Result<Option<PathBuf>> {
     if !media_dir.is_dir() {
         return Ok(None);
     }
+    let requested_codes: Vec<String> = sub_lang
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "auto")
+        .collect();
+    let mut fallback = None;
     for entry in std::fs::read_dir(media_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -241,10 +343,24 @@ fn find_cached_subtitle(media_dir: &Path, prefix: &str) -> Result<Option<PathBuf
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(prefix) && (name.ends_with(".vtt") || name.ends_with(".srt")) {
-            return Ok(Some(path));
+            let lower = name.to_ascii_lowercase();
+            if requested_codes
+                .iter()
+                .any(|c| lower.contains(&format!(".{c}.")) || lower.contains(&format!(".{c}-")))
+            {
+                return Ok(Some(path));
+            }
+            if requested_codes.is_empty() {
+                if lower.contains(".en.") || lower.contains(".en-") {
+                    return Ok(Some(path));
+                }
+                if fallback.is_none() {
+                    fallback = Some(path);
+                }
+            }
         }
     }
-    Ok(None)
+    Ok(fallback)
 }
 
 #[cfg(test)]

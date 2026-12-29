@@ -29,9 +29,10 @@ Always map the full video timeline as structured JSON first:
 vdr index "<video_path_or_url>"
 ```
 
+- **Default (`--profile auto`)**: Automatically adapts across screen recordings, talking heads, fast-cut action/cinema, and vertical `9:16` Shorts/Reels. Override with `--profile screen|talking|action`.
 - For subtle IDE syntax/terminal edits, add `--detail edge`.
-- For silent coding videos or muted screen recordings, add `--ocr auto` to populate `ocr_snippet` using local Tesseract / Windows OCR / macOS Vision when available.
-- For `http(s)://` URLs (like YouTube), `vdr index` automatically fetches and deduplicates English subtitles when available (disable with `--no-subs`), or pass `--transcript-file "<subs.vtt>"` manually.
+- For silent coding videos or muted screen recordings, add `--ocr auto` (fast batched OS OCR).
+- For `http(s)://` URLs (like YouTube), `vdr index` automatically fetches and deduplicates subtitles (`--sub-lang auto` tries English then native video language, or pass e.g. `--sub-lang ja,en`; disable with `--no-subs`).
 - If the video is long (1–3 hours) and `meta.auto_downgraded` is `true`, read the `chapters` overview first, then drill into the relevant time window:
 
 ```bash
@@ -54,7 +55,10 @@ Use the JSON fields to decide **which exact second** and **which screen region**
 Inspect only the timestamps that require visual verification (reading code, compiler errors, UI labels):
 
 ```bash
-# Prefer multi-frame collage inspect to read 2–4 settled ROI crops in ONE vision call:
+# Auto-storyboard for silent or non-text videos (cooking, vlogs, action, nature):
+vdr inspect "<video>" --auto --max-tiles 6 --format json
+
+# Or inspect specific settled ROI crops into one collage:
 vdr inspect "<video>" --times 18.5,42.5,89.0 --rois "0,0.22,0.94,0.33;0.56,0.11,0.38,0.78;0,0.5,1,0.5" --collage --format json
 
 # Or inspect one settled ROI crop:

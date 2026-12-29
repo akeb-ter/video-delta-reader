@@ -116,6 +116,8 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
             rois: Vec::new(),
             roi_px: None,
             collage: false,
+            auto_storyboard: false,
+            max_tiles: 6,
             max_dim: None,
             out_path: Some(full_png.clone()),
             format: InspectFormat::Json,
@@ -146,6 +148,8 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
             rois: Vec::new(),
             roi_px: None,
             collage: false,
+            auto_storyboard: false,
+            max_tiles: 6,
             max_dim: None,
             out_path: Some(roi_png.clone()),
             format: InspectFormat::Json,
@@ -184,8 +188,36 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
             ],
             roi_px: None,
             collage: true,
+            auto_storyboard: false,
+            max_tiles: 6,
             max_dim: None,
             out_path: Some(collage_png.clone()),
+            format: InspectFormat::Json,
+            budget_warn: 5,
+            cache_dir: Some(cache_dir.clone()),
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(collage_out.collage_items.as_ref().map(Vec::len), Some(2));
+    assert!(collage_png.is_file());
+
+    // Auto storyboard picks diverse keyframes cleanly without explicit timestamps.
+    let auto_png = tmp.path().join("auto_storyboard.png");
+    let auto_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            time_sec: 0.0,
+            times_sec: Vec::new(),
+            roi: None,
+            rois: Vec::new(),
+            roi_px: None,
+            collage: false,
+            auto_storyboard: true,
+            max_tiles: 3,
+            max_dim: None,
+            out_path: Some(auto_png.clone()),
             format: InspectFormat::Json,
             budget_warn: 5,
             cache_dir: Some(cache_dir),
@@ -194,6 +226,11 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
         },
     )
     .unwrap();
-    assert_eq!(collage_out.collage_items.as_ref().map(Vec::len), Some(2));
-    assert!(collage_png.is_file());
+    assert!(
+        auto_out
+            .collage_items
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert!(auto_png.is_file());
 }

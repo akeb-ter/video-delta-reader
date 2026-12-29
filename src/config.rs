@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VdrError};
 
 /// Current JSON Event Stream schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Default resolution caps for `vdr inspect`.
 pub const DEFAULT_FULL_FRAME_MAX_DIM: u32 = 1280;
@@ -62,7 +62,33 @@ pub enum InspectFormat {
     Base64,
 }
 
-/// Delta analysis tuning tuned for coding tutorials & screen recordings.
+/// High-level video type preset controlling cut/motion sensitivity.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoProfilePreset {
+    /// Automatically detects screen/talking/action behavior from telemetry.
+    #[default]
+    Auto,
+    /// Tuned for coding tutorials, IDEs, terminals, and slide decks.
+    Screen,
+    /// Tuned for podcasts, interviews, and lectures (merges micro-cuts).
+    Talking,
+    /// Tuned for cinema, vlogs, trailers, sports, and camera motion.
+    Action,
+}
+
+impl VideoProfilePreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Screen => "screen",
+            Self::Talking => "talking",
+            Self::Action => "action",
+        }
+    }
+}
+
+/// Delta analysis tuning tuned across screen recordings and general videos.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeltaProfile {
     pub analysis_width: u32,
@@ -75,6 +101,52 @@ pub struct DeltaProfile {
     pub motion_spike_ratio: f64,
     pub local_edit_min_tile_delta: f64,
     pub settle_delta_threshold: f64,
+}
+
+impl DeltaProfile {
+    /// Builds an aspect-preserving analysis resolution and threshold set for `width x height`.
+    pub fn for_video(width: u32, height: u32, preset: VideoProfilePreset) -> Self {
+        let mut p = match preset {
+            VideoProfilePreset::Auto | VideoProfilePreset::Screen => Self::default(),
+            VideoProfilePreset::Talking => Self {
+                scene_cut_hist_threshold: 0.34,
+                motion_spike_ratio: 0.45,
+                settle_delta_threshold: 0.035,
+                ..Self::default()
+            },
+            VideoProfilePreset::Action => Self {
+                scene_cut_hist_threshold: 0.38,
+                motion_spike_ratio: 0.48,
+                settle_delta_threshold: 0.04,
+                ..Self::default()
+            },
+        };
+
+        let (aw, ah, cols, rows) = compute_aspect_grid(width, height);
+        p.analysis_width = aw;
+        p.analysis_height = ah;
+        p.grid_cols = cols;
+        p.grid_rows = rows;
+        p
+    }
+}
+
+/// Computes aspect-preserving even `(width, height)` (`<= 320` long edge) and proportional grid.
+pub fn compute_aspect_grid(src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (320, 180, 16, 9);
+    }
+    let long_edge = 320.0;
+    let scale = long_edge / (src_w.max(src_h) as f64);
+    let make_even = |v: f64| -> u32 {
+        let n = (v.round() as u32).max(64);
+        n + (n % 2)
+    };
+    let aw = make_even(src_w as f64 * scale);
+    let ah = make_even(src_h as f64 * scale);
+    let cols = (aw / 20).clamp(6, 18);
+    let rows = (ah / 20).clamp(6, 18);
+    (aw, ah, cols, rows)
 }
 
 impl Default for DeltaProfile {
@@ -228,13 +300,16 @@ fn parse_four_numbers<T: std::str::FromStr>(raw: &str, label: &str) -> Result<[T
 pub struct IndexConfig {
     pub sample_fps: f64,
     pub detail: DetailMode,
+    pub profile_preset: VideoProfilePreset,
     pub level: IndexLevel,
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
     pub max_tokens: usize,
     pub no_audio: bool,
     pub no_subs: bool,
+    pub sub_lang: String,
     pub whisper_model: Option<String>,
+    pub whisper_lang: Option<String>,
     pub transcript_file: Option<PathBuf>,
     pub ocr_cmd: Option<String>,
     pub no_cache: bool,
@@ -249,13 +324,16 @@ impl Default for IndexConfig {
         Self {
             sample_fps: 2.0,
             detail: DetailMode::Standard,
+            profile_preset: VideoProfilePreset::Auto,
             level: IndexLevel::Scenes,
             start_sec: None,
             end_sec: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             no_audio: false,
             no_subs: false,
+            sub_lang: "auto".to_string(),
             whisper_model: None,
+            whisper_lang: None,
             transcript_file: None,
             ocr_cmd: None,
             no_cache: false,
@@ -276,6 +354,8 @@ pub struct InspectConfig {
     pub rois: Vec<NormalizedRoi>,
     pub roi_px: Option<PixelRect>,
     pub collage: bool,
+    pub auto_storyboard: bool,
+    pub max_tiles: usize,
     pub max_dim: Option<u32>,
     pub out_path: Option<PathBuf>,
     pub format: InspectFormat,
@@ -329,5 +409,16 @@ mod tests {
         assert!(NormalizedRoi::parse("1.0,0.0,0.2,0.2").is_err());
         assert!(NormalizedRoi::parse("0.0,0.0,0.0,0.2").is_err());
         assert!(PixelRect::parse("10,10,0,20").is_err());
+    }
+
+    #[test]
+    fn portrait_and_landscape_grids_preserve_aspect() {
+        let port = DeltaProfile::for_video(1080, 1920, VideoProfilePreset::Auto);
+        assert_eq!((port.analysis_width, port.analysis_height), (180, 320));
+        assert_eq!((port.grid_cols, port.grid_rows), (9, 16));
+
+        let land = DeltaProfile::for_video(1920, 1080, VideoProfilePreset::Action);
+        assert_eq!((land.analysis_width, land.analysis_height), (320, 180));
+        assert!(land.scene_cut_hist_threshold > 0.35);
     }
 }

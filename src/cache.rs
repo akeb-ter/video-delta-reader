@@ -83,10 +83,17 @@ pub fn compute_index_cache_key(file_fp: &str, cfg: &IndexConfig) -> Result<Strin
     hasher.update(&SCHEMA_VERSION.to_le_bytes());
     hasher.update(&cfg.sample_fps.to_bits().to_le_bytes());
     hasher.update(cfg.detail.as_str().as_bytes());
+    hasher.update(cfg.profile_preset.as_str().as_bytes());
     hasher.update(&[u8::from(cfg.no_audio), u8::from(cfg.no_subs)]);
+    hasher.update(b"sub_lang:");
+    hasher.update(cfg.sub_lang.as_bytes());
     if let Some(model) = &cfg.whisper_model {
         hasher.update(b"whisper:");
         hasher.update(model.as_bytes());
+    }
+    if let Some(wlang) = &cfg.whisper_lang {
+        hasher.update(b"wlang:");
+        hasher.update(wlang.as_bytes());
     }
     if let Some(tfile) = &cfg.transcript_file {
         hasher.update(b"tfile:");

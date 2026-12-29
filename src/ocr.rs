@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::PixelRect;
@@ -23,7 +24,7 @@ pub fn detect_ocr_backend() -> Option<&'static str> {
     None
 }
 
-/// Runs OCR (`auto` system backend or explicit `<cmd> <png>`) on a settled keyframe.
+/// Runs OCR (`auto` system backend or explicit `<cmd> <png>`) on a single keyframe.
 pub fn extract_ocr_snippet(
     tools: &ToolPaths,
     video_path: &Path,
@@ -31,18 +32,64 @@ pub fn extract_ocr_snippet(
     roi_px: Option<PixelRect>,
     ocr_cmd: &str,
 ) -> Result<Option<String>> {
-    let png = extract_single_frame_png(tools, video_path, ts_sec, roi_px, 1568)?;
-    let tmp_dir = std::env::temp_dir();
-    let tmp_path = tmp_dir.join(format!("vdr_ocr_{}_{:.3}.png", std::process::id(), ts_sec));
-    std::fs::write(&tmp_path, &png.bytes)?;
+    let mut batch = extract_ocr_batch(tools, video_path, &[(0, ts_sec, roi_px)], ocr_cmd)?;
+    Ok(batch.pop().and_then(|(_, text)| text))
+}
 
-    let result = if ocr_cmd.eq_ignore_ascii_case("auto") {
-        run_auto_ocr(&tmp_path)
+/// Runs OCR across multiple `(id, timestamp, optional ROI)` keyframes, batching OS engines
+/// in one session (e.g., loading WinRT `OcrEngine` once instead of per frame).
+pub fn extract_ocr_batch(
+    tools: &ToolPaths,
+    video_path: &Path,
+    targets: &[(usize, f64, Option<PixelRect>)],
+    ocr_cmd: &str,
+) -> Result<Vec<(usize, Option<String>)>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let is_auto = ocr_cmd.eq_ignore_ascii_case("auto");
+    let backend = if is_auto {
+        detect_ocr_backend()
     } else {
-        run_custom_ocr(ocr_cmd, &tmp_path)
+        Some("custom")
     };
-    let _ = std::fs::remove_file(&tmp_path);
-    result.map(|opt| opt.map(normalize_and_truncate))
+    if is_auto && backend.is_none() {
+        return Ok(targets.iter().map(|&(id, _, _)| (id, None)).collect());
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("vdr_ocr_batch_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let mut staged: Vec<(usize, PathBuf)> = Vec::with_capacity(targets.len());
+    for &(id, ts_sec, roi_px) in targets {
+        if let Ok(png) = extract_single_frame_png(tools, video_path, ts_sec, roi_px, 1568) {
+            let path = tmp_dir.join(format!("scene_{id}.png"));
+            std::fs::write(&path, &png.bytes)?;
+            staged.push((id, path));
+        }
+    }
+
+    let out = match backend {
+        #[cfg(target_os = "windows")]
+        Some("windows-ocr") => run_windows_ocr_batch(&staged),
+        _ => {
+            let mut results = Vec::with_capacity(staged.len());
+            for (id, path) in &staged {
+                let txt = match backend {
+                    Some("tesseract") => run_tesseract(path)?,
+                    #[cfg(target_os = "macos")]
+                    Some("macos-vision") => run_macos_vision(path)?,
+                    Some("custom") => run_custom_ocr(ocr_cmd, path)?,
+                    _ => None,
+                };
+                results.push((*id, txt.map(normalize_and_truncate)));
+            }
+            Ok(results)
+        }
+    };
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    out
 }
 
 fn run_custom_ocr(ocr_cmd: &str, img_path: &Path) -> Result<Option<String>> {
@@ -61,17 +108,6 @@ fn run_custom_ocr(ocr_cmd: &str, img_path: &Path) -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-fn run_auto_ocr(img_path: &Path) -> Result<Option<String>> {
-    match detect_ocr_backend() {
-        Some("tesseract") => run_tesseract(img_path),
-        #[cfg(target_os = "windows")]
-        Some("windows-ocr") => run_windows_ocr(img_path),
-        #[cfg(target_os = "macos")]
-        Some("macos-vision") => run_macos_vision(img_path),
-        _ => Ok(None),
-    }
-}
-
 fn run_tesseract(img_path: &Path) -> Result<Option<String>> {
     let out = Command::new("tesseract")
         .arg(img_path)
@@ -86,8 +122,19 @@ fn run_tesseract(img_path: &Path) -> Result<Option<String>> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_ocr(img_path: &Path) -> Result<Option<String>> {
-    let escaped = img_path.to_string_lossy().replace('\'', "''");
+fn run_windows_ocr_batch(staged: &[(usize, PathBuf)]) -> Result<Vec<(usize, Option<String>)>> {
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items_ps = staged
+        .iter()
+        .map(|(id, path)| {
+            let escaped = path.to_string_lossy().replace('\'', "''");
+            format!("@{{id={id};p='{escaped}'}}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
     let script = format!(
         "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
          $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]; \
@@ -97,24 +144,43 @@ fn run_windows_ocr(img_path: &Path) -> Result<Option<String>> {
            $m = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethodDefinition }} | Select-Object -First 1; \
            $t = $m.MakeGenericMethod($Type).Invoke($null, @($Op)); $t.Wait(); return $t.Result \
          }}; \
-         $f = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped}')) ([Windows.Storage.StorageFile]); \
-         $s = Await ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
-         $d = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
-         $b = Await ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
          $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
-         if ($e) {{ $r = Await ($e.RecognizeAsync($b)) ([Windows.Media.Ocr.OcrResult]); Write-Output $r.Text }}; \
-         $s.Dispose()"
+         if ($e) {{ \
+           $items = @({items_ps}); \
+           foreach ($it in $items) {{ \
+             $f = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($it.p)) ([Windows.Storage.StorageFile]); \
+             $s = Await ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
+             $d = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
+             $b = Await ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
+             $r = Await ($e.RecognizeAsync($b)) ([Windows.Media.Ocr.OcrResult]); \
+             $s.Dispose(); \
+             $txt = ($r.Text -replace '\\s+', ' ').Trim(); \
+             if ($txt) {{ Write-Output \"$($it.id)`t$txt\" }} \
+           }} \
+         }}"
     );
+
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let txt = String::from_utf8_lossy(&o.stdout).to_string();
-            Ok((!txt.trim().is_empty()).then_some(txt))
+
+    let mut map: HashMap<usize, String> = HashMap::new();
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some((id_str, text)) = line.split_once('\t')
+                && let Ok(id) = id_str.trim().parse::<usize>()
+            {
+                let norm = normalize_and_truncate(text.to_string());
+                if !norm.is_empty() {
+                    map.insert(id, norm);
+                }
+            }
         }
-        _ => Ok(None),
     }
+
+    Ok(staged.iter().map(|(id, _)| (*id, map.remove(id))).collect())
 }
 
 #[cfg(target_os = "macos")]
