@@ -22,7 +22,7 @@ default = []
 whisper = ["dep:whisper-rs", "dep:ureq", "dep:sha2"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
 directories = "6.0"
@@ -32,9 +32,9 @@ serde_json = "1.0"
 thiserror = "2.0"
 
 # Optional speech-to-text stack (--features whisper)
-sha2 = { version = "0.10", optional = true }
-ureq = { version = "2.12", optional = true }
-whisper-rs = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
+ureq = { version = "3.6", optional = true }
+whisper-rs = { version = "0.16", optional = true }
 
 [dev-dependencies]
 tempfile = "3.14"
