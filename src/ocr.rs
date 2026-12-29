@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -164,7 +163,7 @@ fn run_windows_ocr_batch(staged: &[(usize, PathBuf)]) -> Result<Vec<(usize, Opti
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output();
 
-    let mut map: HashMap<usize, String> = HashMap::new();
+    let mut map: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     if let Ok(o) = out
         && o.status.success()
     {
