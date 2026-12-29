@@ -133,27 +133,17 @@ pub fn transcribe_pcm(
         .full(params, pcm)
         .map_err(|e| VdrError::Whisper(format!("inference failed: {e}")))?;
 
-    let count = state
-        .full_n_segments()
-        .map_err(|e| VdrError::Whisper(format!("segment query failed: {e}")))?;
-
-    let mut segments = Vec::with_capacity(count as usize);
-    for idx in 0..count {
-        let text = state
-            .full_get_segment_text(idx)
+    let mut segments = Vec::with_capacity(state.full_n_segments().max(0) as usize);
+    for segment in state.as_iter() {
+        let text = segment
+            .to_str_lossy()
             .map_err(|e| VdrError::Whisper(format!("segment text failed: {e}")))?;
-        let t0 = state
-            .full_get_segment_t0(idx)
-            .map_err(|e| VdrError::Whisper(format!("segment t0 failed: {e}")))?;
-        let t1 = state
-            .full_get_segment_t1(idx)
-            .map_err(|e| VdrError::Whisper(format!("segment t1 failed: {e}")))?;
         let trimmed = text.trim().to_string();
         if !trimmed.is_empty() {
             segments.push(TranscriptSegment {
                 // whisper.cpp timestamps are in centiseconds (10ms units)
-                start: round4(t0 as f64 / 100.0),
-                end: round4(t1 as f64 / 100.0),
+                start: round4(segment.start_timestamp() as f64 / 100.0),
+                end: round4(segment.end_timestamp() as f64 / 100.0),
                 text: trimmed,
             });
         }

@@ -34,7 +34,7 @@ thiserror = "2.0"
 # Optional speech-to-text stack (--features whisper)
 sha2 = { version = "0.10", optional = true }
 ureq = { version = "2.12", optional = true }
-whisper-rs = { version = "0.13", optional = true }
+whisper-rs = { version = "0.16", optional = true }
 
 [dev-dependencies]
 tempfile = "3.14"
