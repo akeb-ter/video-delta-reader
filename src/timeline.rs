@@ -6,13 +6,17 @@ use crate::audio::{
     AudioAnalysis, AudioTag, audio_peak_in_span, classify_audio_span, dominant_audio_class,
     transcript_in_span,
 };
-use crate::config::{IndexConfig, IndexLevel, SCHEMA_VERSION, VideoProfilePreset, round4};
+use crate::config::{
+    IndexConfig, IndexLevel, RevealMode, SCHEMA_VERSION, TemporalProbeMode, VideoProfilePreset,
+    round4,
+};
 use crate::delta::{
     ChangePattern, DeltaAnalysis, FrameDeltaSample, hist_l1_slice, pick_settled_timestamp,
 };
 use crate::error::Result;
 use crate::ffmpeg::{ToolPaths, VideoMeta};
-use crate::ocr::extract_ocr_batch;
+use crate::ocr::{extract_ocr_batch, extract_ocr_on_images};
+use crate::temporal::{TemporalSignal, probe_candidate_scenes, run_reveal_transform};
 
 /// Compact JSON Event Stream response returned by `vdr index`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +37,10 @@ pub struct IndexMeta {
     pub sample_fps: f64,
     pub detail_mode: String,
     pub detected_profile: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporal_probe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporal_windows_probed: Option<usize>,
     pub level: IndexLevel,
     pub requested_level: IndexLevel,
     pub auto_downgraded: bool,
@@ -104,6 +112,8 @@ pub struct TimelineEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<TemporalSignal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -118,6 +128,10 @@ pub struct CachedIndex {
     pub sample_fps: f64,
     pub detail_mode: String,
     pub detected_profile: String,
+    #[serde(default)]
+    pub temporal_probe: String,
+    #[serde(default)]
+    pub temporal_windows_probed: usize,
     pub audio: AudioSummary,
     pub events: Vec<TimelineEvent>,
     pub scenes: Vec<TimelineEvent>,
@@ -166,6 +180,19 @@ pub fn build_cached_index(
         &detected_profile,
     );
 
+    let temporal_windows_probed = if cfg.temporal_probe != TemporalProbeMode::Off {
+        probe_candidate_scenes(
+            tools,
+            video_path,
+            video_meta,
+            &mut scenes,
+            cfg.temporal_probe,
+            cfg.temporal_window_sec,
+        )?
+    } else {
+        0
+    };
+
     if let Some(ocr_cmd) = &cfg.ocr_cmd {
         let targets: Vec<(usize, f64, Option<crate::config::PixelRect>)> = scenes
             .iter()
@@ -191,6 +218,55 @@ pub fn build_cached_index(
                 }
             }
         }
+
+        // Also run OCR on temporal-reveal images for any scenes flagged with hidden flicker/motion text.
+        let mut reveal_imgs = Vec::new();
+        for (idx, scene) in scenes.iter().enumerate() {
+            let Some(sig) = &scene.temporal else {
+                continue;
+            };
+            let roi_px = crate::config::NormalizedRoi {
+                x: sig.roi[0],
+                y: sig.roi[1],
+                w: sig.roi[2],
+                h: sig.roi[3],
+            }
+            .to_pixel_rect(video_meta.width, video_meta.height)
+            .ok();
+            let mode = match sig.recommended_mode.as_str() {
+                "trails" => RevealMode::Trails,
+                "std" => RevealMode::Std,
+                _ => RevealMode::Diff,
+            };
+            let start = (scene.start + 0.2).min((scene.end - 0.3).max(scene.start));
+            if let Ok(rendered) = run_reveal_transform(
+                tools,
+                video_path,
+                video_meta,
+                start,
+                cfg.temporal_window_sec,
+                roi_px,
+                mode,
+                None,
+            ) {
+                reveal_imgs.push((idx, rendered.image));
+            }
+        }
+        if !reveal_imgs.is_empty()
+            && let Ok(rev_results) = extract_ocr_on_images(&reveal_imgs, ocr_cmd)
+        {
+            for (idx, snippet_opt) in rev_results {
+                if let (Some(scene), Some(rev_txt)) = (scenes.get_mut(idx), snippet_opt) {
+                    let merged = match scene.ocr_snippet.take() {
+                        Some(existing) if !existing.is_empty() => {
+                            format!("{existing} | [reveal] {rev_txt}")
+                        }
+                        _ => format!("[reveal] {rev_txt}"),
+                    };
+                    scene.ocr_snippet = Some(merged.chars().take(200).collect());
+                }
+            }
+        }
     }
 
     let chapters = build_chapters(&scenes, audio);
@@ -204,6 +280,8 @@ pub fn build_cached_index(
         sample_fps: round4(delta.sample_fps),
         detail_mode: cfg.detail.as_str().to_string(),
         detected_profile,
+        temporal_probe: cfg.temporal_probe.as_str().to_string(),
+        temporal_windows_probed,
         audio: AudioSummary {
             has_audio: audio.has_audio,
             peak_db: audio.peak_db,
@@ -319,6 +397,10 @@ fn assemble_response(
             sample_fps: cached.sample_fps,
             detail_mode: cached.detail_mode.clone(),
             detected_profile: cached.detected_profile.clone(),
+            temporal_probe: (!cached.temporal_probe.is_empty() && cached.temporal_probe != "off")
+                .then(|| cached.temporal_probe.clone()),
+            temporal_windows_probed: (cached.temporal_windows_probed > 0)
+                .then_some(cached.temporal_windows_probed),
             level,
             requested_level,
             auto_downgraded,
@@ -466,6 +548,7 @@ fn build_events(
             audio_tag: classify_audio_span(&audio.windows, start, end),
             transcript: transcript_in_span(&audio.segments, start, end, is_final),
             ocr_snippet: None,
+            temporal: None,
             note,
         });
 
@@ -645,6 +728,7 @@ fn build_scenes(
                 audio_tag: classify_audio_span(&audio.windows, start, end),
                 transcript: transcript_in_span(&audio.segments, start, end, is_end),
                 ocr_snippet: None,
+                temporal: None,
                 note: build_event_note(event_type, peak_tile, audio, start, end),
             });
 
@@ -824,6 +908,7 @@ fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<Timeli
                 audio_tag: classify_audio_span(&audio.windows, start, end),
                 transcript: transcript_preview,
                 ocr_snippet: None,
+                temporal: None,
                 note: Some(format!(
                     "contains {} scenes; drill down with `--level scenes --start {} --end {}`",
                     group.len(),

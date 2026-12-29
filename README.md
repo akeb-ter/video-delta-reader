@@ -103,8 +103,9 @@ Add `--rubric benches/rubrics/example_coding_tutorial.json` (and optionally `--r
 - **v0.1.0**: Lean Rust CLI (`index`, `inspect`, `doctor`, `cache`), `SKILL.md`, OS cache, `yt-dlp` URL support, optional `whisper-rs`, and CI/CD release matrix ([archived benchmark](docs/reports/v0.1.0-youtube-benchmark.md)).
 - **v0.2.0**: `--ocr auto` (`tesseract` / Windows WinRT OCR / macOS Vision), `--collage` multi-ROI frame packing, cursor-jitter ROI filtering, index token compression, automatic YouTube subtitle fetching + rolling `.vtt` deduplication, and non-HLS stream resilience.
 - **v0.3.0**: Universal video support (`--profile auto|screen|talking|action`, portrait `9:16` Shorts grids, anti-flicker smoothing, strict scroll gating), `vdr inspect --auto` storyboard collage, batched Windows OCR, exact midpoint subtitle attribution, `--sub-lang` multilingual captions, and pure-Rust `audio_tag` (`speech`/`music`/`sfx`/`silent`) + Whisper upgrades.
-- **v0.4.0 (Current)**: Visual-only whole-video engine (`rgb24` chroma+luma delta, pure-visual scene `visual` swatches + `3×3` layout grid + `repeat_of` shot recurrence + `evolving` take exit keyframes), paginated `3×3` `vdr inspect --whole` storyboards, instant cache reuse pointer, rotated phone metadata fix, and sidecar cleanup.
-- **v0.5.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
+- **v0.4.0**: Visual-only whole-video engine (`rgb24` chroma+luma delta, pure-visual scene `visual` swatches + `3×3` layout grid + `repeat_of` shot recurrence + `evolving` take exit keyframes), paginated `3×3` `vdr inspect --whole` storyboards, instant cache reuse pointer, rotated phone metadata fix, and sidecar cleanup.
+- **v0.5.0 (Current)**: Pure-Rust native-resolution temporal & optical-illusion reveal engine (`--temporal-probe off|auto|on`, `--reveal auto|diff|mean|std|trails|bg-sub|squint|stereogram|contrast|rgb-split|sheet`), automatic reveal tile insertion in `--whole`, optional OCR on revealed flicker regions, and `benches/temporal_compare.py` A/B benchmark suite.
+- **v0.6.0 (Next)**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
 
 ## License
 

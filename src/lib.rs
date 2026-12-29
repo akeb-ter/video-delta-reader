@@ -7,6 +7,7 @@ pub mod ffmpeg;
 pub mod inspect;
 pub mod ocr;
 pub mod source;
+pub mod temporal;
 pub mod timeline;
 
 #[cfg(feature = "whisper")]

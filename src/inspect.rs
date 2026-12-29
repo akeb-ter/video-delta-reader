@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -9,14 +10,15 @@ use crate::cache::{
 };
 use crate::config::{
     DEFAULT_FULL_FRAME_MAX_DIM, DEFAULT_ROI_MAX_DIM, IndexConfig, IndexLevel, InspectConfig,
-    InspectFormat, NormalizedRoi, PixelRect,
+    InspectFormat, NormalizedRoi, PixelRect, RevealMode,
 };
 use crate::error::{Result, VdrError};
 use crate::ffmpeg::{
-    ToolPaths, VideoMeta, decode_single_frame_image, extract_single_frame_png, pack_collage_png,
-    probe_video,
+    ToolPaths, VideoMeta, decode_single_frame_image, encode_capped_png, extract_single_frame_png,
+    pack_collage_png, pack_labeled_collage_png, probe_video,
 };
 use crate::source::resolve_source_with_options;
+use crate::temporal::run_reveal_transform;
 use crate::timeline::{CachedIndex, TimelineEvent};
 
 /// Metadata for a single tile inside a collage or storyboard image.
@@ -55,6 +57,10 @@ pub struct InspectOutput {
     pub total_pages: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_repeats: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reveal_mode_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reveal_scores: Option<BTreeMap<String, f64>>,
     pub max_dim_applied: u32,
     pub output_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +89,20 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
             &tools,
             &cache_dir,
             &file_fp,
+            cfg,
+        );
+    }
+
+    if let Some(reveal_mode) = cfg.reveal {
+        return inspect_reveal(
+            &source.display_name,
+            &source.source_id,
+            &source.local_path,
+            &meta,
+            &tools,
+            &cache_dir,
+            &file_fp,
+            reveal_mode,
             cfg,
         );
     }
@@ -212,6 +232,8 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         pages: None,
         total_pages: None,
         skipped_repeats: None,
+        reveal_mode_used: None,
+        reveal_scores: None,
         max_dim_applied: max_dim,
         output_path: out_path.display().to_string(),
         base64_png,
@@ -219,6 +241,119 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         budget_warn_threshold: cfg.budget_warn,
         budget_warning,
     })
+}
+
+#[derive(Clone, Debug)]
+enum WholeTarget {
+    Normal(f64),
+    Reveal {
+        ts: f64,
+        roi: [f64; 4],
+        mode: RevealMode,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_reveal(
+    display_name: &str,
+    source_id: &str,
+    local_path: &Path,
+    meta: &VideoMeta,
+    tools: &ToolPaths,
+    cache_dir: &Path,
+    file_fp: &str,
+    mode: RevealMode,
+    cfg: &InspectConfig,
+) -> Result<InspectOutput> {
+    if !cfg.time_sec.is_finite() || cfg.time_sec < 0.0 {
+        return Err(VdrError::InvalidInput(format!(
+            "--time must be non-negative finite, got {}",
+            cfg.time_sec
+        )));
+    }
+    if meta.duration_sec > 0.0 && cfg.time_sec > meta.duration_sec + 0.5 {
+        return Err(VdrError::InvalidInput(format!(
+            "requested timestamp {:.3}s exceeds video duration {:.3}s",
+            cfg.time_sec, meta.duration_sec
+        )));
+    }
+
+    let roi_px = resolve_effective_roi(cfg, meta.width, meta.height)?;
+    let max_dim = cfg.max_dim.unwrap_or(DEFAULT_ROI_MAX_DIM);
+    let rendered = run_reveal_transform(
+        tools,
+        local_path,
+        meta,
+        cfg.time_sec,
+        cfg.window_sec,
+        roi_px,
+        mode,
+        cfg.reveal_invert,
+    )?;
+    let encoded = encode_capped_png(rendered.image, max_dim)?;
+
+    let out_path = match &cfg.out_path {
+        Some(p) => {
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            p.clone()
+        }
+        None => default_reveal_path(cache_dir, source_id, cfg.time_sec, &rendered.mode_used)?,
+    };
+    std::fs::write(&out_path, &encoded.bytes)?;
+
+    let inspect_count = bump_inspect_count(cache_dir, file_fp)?;
+    let budget_warning = if cfg.budget_warn > 0 && inspect_count > cfg.budget_warn {
+        let msg = format!(
+            "soft budget warning: {inspect_count} inspect calls on '{}' (default budget: {})",
+            display_name, cfg.budget_warn
+        );
+        eprintln!("[vdr] {msg}");
+        Some(msg)
+    } else {
+        None
+    };
+
+    let base64_png = if cfg.format == InspectFormat::Base64 {
+        Some(BASE64.encode(&encoded.bytes))
+    } else {
+        None
+    };
+
+    Ok(InspectOutput {
+        source: display_name.to_string(),
+        timestamp_sec: cfg.time_sec,
+        source_resolution: format!("{}x{}", meta.width, meta.height),
+        frame_width: encoded.width,
+        frame_height: encoded.height,
+        roi_px,
+        collage_items: None,
+        pages: None,
+        total_pages: None,
+        skipped_repeats: None,
+        reveal_mode_used: Some(rendered.mode_used),
+        reveal_scores: rendered.scores,
+        max_dim_applied: max_dim,
+        output_path: out_path.display().to_string(),
+        base64_png,
+        inspect_count,
+        budget_warn_threshold: cfg.budget_warn,
+        budget_warning,
+    })
+}
+
+fn default_reveal_path(
+    cache_dir: &Path,
+    source_id: &str,
+    ts_sec: f64,
+    mode_used: &str,
+) -> Result<PathBuf> {
+    let dir = cache_dir.join("frames");
+    std::fs::create_dir_all(&dir)?;
+    let prefix: String = source_id.chars().take(12).collect();
+    let ts_ms = (ts_sec * 1000.0).round() as u64;
+    Ok(dir.join(format!("{prefix}_{ts_ms}ms_reveal_{mode_used}.png")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,9 +369,10 @@ fn inspect_whole_video(
     cfg: &InspectConfig,
 ) -> Result<InspectOutput> {
     let (scenes, dur) = load_or_build_scenes(input, cache_dir, file_fp, cfg, meta.duration_sec)?;
-    let (targets, skipped_repeats) = build_whole_video_targets(&scenes, dur, cfg.include_repeats);
+    let (targets, skipped_repeats) =
+        build_whole_targets_with_reveals(&scenes, dur, cfg.include_repeats);
     let per_page = cfg.tiles_per_page.clamp(1, 9);
-    let chunks: Vec<&[f64]> = targets.chunks(per_page).collect();
+    let chunks: Vec<&[WholeTarget]> = targets.chunks(per_page).collect();
     let total_pages = chunks.len().max(1);
     let selected_pages =
         parse_page_selector(cfg.page.as_deref(), total_pages, cfg.max_pages.max(1))?;
@@ -251,15 +387,49 @@ fn inspect_whole_video(
         let slice = chunks[page_num - 1];
         let mut tiles = Vec::with_capacity(slice.len());
         let mut items = Vec::with_capacity(slice.len());
-        for &ts in slice {
-            let img = decode_single_frame_image(tools, local_path, ts, roi_px)?;
-            tiles.push((ts, img));
-            items.push(CollageItemMeta {
-                timestamp_sec: ts,
-                roi_px,
-            });
+        for target in slice {
+            match target {
+                WholeTarget::Normal(ts) => {
+                    let img = decode_single_frame_image(tools, local_path, *ts, roi_px)?;
+                    tiles.push((format!("t={ts:.2}s"), img));
+                    items.push(CollageItemMeta {
+                        timestamp_sec: *ts,
+                        roi_px,
+                    });
+                }
+                WholeTarget::Reveal { ts, roi, mode } => {
+                    let item_roi = roi_px.or_else(|| {
+                        NormalizedRoi {
+                            x: roi[0],
+                            y: roi[1],
+                            w: roi[2],
+                            h: roi[3],
+                        }
+                        .to_pixel_rect(meta.width, meta.height)
+                        .ok()
+                    });
+                    let rendered = run_reveal_transform(
+                        tools,
+                        local_path,
+                        meta,
+                        *ts,
+                        cfg.window_sec,
+                        item_roi,
+                        *mode,
+                        cfg.reveal_invert,
+                    )?;
+                    tiles.push((
+                        format!("t={ts:.2}s [{}]", rendered.mode_used),
+                        rendered.image,
+                    ));
+                    items.push(CollageItemMeta {
+                        timestamp_sec: *ts,
+                        roi_px: item_roi,
+                    });
+                }
+            }
         }
-        let png = pack_collage_png(&tiles, cap)?;
+        let png = pack_labeled_collage_png(&tiles, cap)?;
         let out_path = whole_page_output_path(
             cfg.out_path.as_deref(),
             cache_dir,
@@ -300,9 +470,14 @@ fn inspect_whole_video(
         .cloned()
         .ok_or_else(|| VdrError::InvalidInput("no storyboard pages selected".into()))?;
 
+    let first_ts = match targets.first() {
+        Some(WholeTarget::Normal(ts)) | Some(WholeTarget::Reveal { ts, .. }) => *ts,
+        None => 0.0,
+    };
+
     Ok(InspectOutput {
         source: display_name.to_string(),
-        timestamp_sec: targets.first().copied().unwrap_or(0.0),
+        timestamp_sec: first_ts,
         source_resolution: format!("{}x{}", meta.width, meta.height),
         frame_width: primary.frame_width,
         frame_height: primary.frame_height,
@@ -311,6 +486,8 @@ fn inspect_whole_video(
         pages: Some(rendered_pages),
         total_pages: Some(total_pages),
         skipped_repeats: Some(skipped_repeats),
+        reveal_mode_used: None,
+        reveal_scores: None,
         max_dim_applied: cap,
         output_path: primary.output_path,
         base64_png: first_base64,
@@ -318,6 +495,48 @@ fn inspect_whole_video(
         budget_warn_threshold: cfg.budget_warn,
         budget_warning,
     })
+}
+
+fn build_whole_targets_with_reveals(
+    scenes: &[TimelineEvent],
+    duration_sec: f64,
+    include_repeats: bool,
+) -> (Vec<WholeTarget>, usize) {
+    if scenes.is_empty() {
+        return (vec![WholeTarget::Normal((duration_sec * 0.25).max(0.0))], 0);
+    }
+    let mut targets = Vec::new();
+    let mut skipped_repeats = 0usize;
+    for sc in scenes {
+        let is_repeat = sc.visual.as_ref().and_then(|v| v.repeat_of).is_some();
+        if is_repeat && !include_repeats {
+            skipped_repeats += 1;
+            continue;
+        }
+        targets.push(WholeTarget::Normal(sc.suggested_ts));
+        if let Some(sig) = &sc.temporal {
+            let mode = match sig.recommended_mode.as_str() {
+                "trails" => RevealMode::Trails,
+                "std" => RevealMode::Std,
+                _ => RevealMode::Diff,
+            };
+            let probe_ts = (sc.start + 0.2).min((sc.end - 0.3).max(sc.start));
+            targets.push(WholeTarget::Reveal {
+                ts: probe_ts,
+                roi: sig.roi,
+                mode,
+            });
+        }
+        if let Some(end_ts) = sc.end_suggested_ts
+            && (end_ts - sc.suggested_ts).abs() >= 2.0
+        {
+            targets.push(WholeTarget::Normal(end_ts));
+        }
+    }
+    if targets.is_empty() {
+        targets.push(WholeTarget::Normal(scenes[0].suggested_ts));
+    }
+    (targets, skipped_repeats)
 }
 
 fn load_or_build_scenes(

@@ -1,8 +1,10 @@
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use video_delta_reader::config::{
-    DetailMode, IndexConfig, IndexLevel, InspectConfig, InspectFormat, NormalizedRoi,
+    DetailMode, IndexConfig, IndexLevel, InspectConfig, InspectFormat, NormalizedRoi, RevealMode,
+    TemporalProbeMode,
 };
 use video_delta_reader::ffmpeg::find_on_path;
 use video_delta_reader::{index_video, inspect_frame};
@@ -210,4 +212,138 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
     .unwrap();
     assert!(whole_out.total_pages.unwrap_or(0) >= 1);
     assert!(whole_png.is_file());
+}
+
+fn pseudo_noise(seed: u64) -> u8 {
+    let mut x = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    if (x & 1) == 0 { 245 } else { 10 }
+}
+
+fn create_synthetic_flicker_video(out_path: &Path) -> bool {
+    let Some(ffmpeg) = find_on_path("ffmpeg") else {
+        return false;
+    };
+    let w = 256usize;
+    let h = 256usize;
+    let mut child = match Command::new(ffmpeg)
+        .args([
+            "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "256x256", "-r", "30",
+            "-i", "pipe:0", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
+        ])
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut frame = vec![0u8; w * h];
+        // 45 frames (1.5s @ 30fps): top half has hidden static block in flickering noise;
+        // bottom half is dark static.
+        for t in 0..45usize {
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    if (24..140).contains(&y) && (24..232).contains(&x) {
+                        let in_fg = (52..112).contains(&y) && (64..192).contains(&x);
+                        frame[i] = if in_fg {
+                            pseudo_noise(i as u64)
+                        } else {
+                            pseudo_noise((i as u64) ^ ((t as u64) * 999983))
+                        };
+                    } else {
+                        frame[i] = 16;
+                    }
+                }
+            }
+            if stdin.write_all(&frame).is_err() {
+                return false;
+            }
+        }
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+#[test]
+fn end_to_end_flicker_probe_and_reveal_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let video_path = tmp.path().join("flicker_hidden.mp4");
+    if !create_synthetic_flicker_video(&video_path) {
+        eprintln!("skipping flicker e2e test because ffmpeg is unavailable");
+        return;
+    }
+
+    let video_str = video_path.to_str().unwrap();
+    let cache_dir = tmp.path().join("cache");
+
+    // 1. Baseline off mode reports no temporal signal.
+    let off_res = index_video(
+        video_str,
+        &IndexConfig {
+            no_audio: true,
+            no_subs: true,
+            temporal_probe: TemporalProbeMode::Off,
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(off_res.events.iter().all(|e| e.temporal.is_none()));
+
+    // 2. Auto/On mode flags flicker_contrast with recommended_mode = diff.
+    let on_res = index_video(
+        video_str,
+        &IndexConfig {
+            no_audio: true,
+            no_subs: true,
+            temporal_probe: TemporalProbeMode::On,
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sig = on_res
+        .events
+        .iter()
+        .find_map(|e| e.temporal.as_ref())
+        .expect("expected temporal flicker signal");
+    assert_eq!(sig.kind, "flicker_contrast");
+    assert_eq!(sig.recommended_mode, "diff");
+
+    // 3. Explicit --reveal diff and --reveal auto produce PNGs.
+    let diff_png = tmp.path().join("reveal_diff.png");
+    let diff_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            time_sec: 0.2,
+            reveal: Some(RevealMode::Diff),
+            out_path: Some(diff_png.clone()),
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(diff_out.reveal_mode_used.as_deref(), Some("diff"));
+    assert!(diff_png.is_file());
+
+    let sheet_png = tmp.path().join("reveal_sheet.png");
+    let sheet_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            time_sec: 0.2,
+            reveal: Some(RevealMode::Sheet),
+            out_path: Some(sheet_png.clone()),
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sheet_out.reveal_mode_used.as_deref(), Some("sheet"));
+    assert!(sheet_png.is_file());
 }

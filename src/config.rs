@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VdrError};
 
 /// Current JSON Event Stream schema version.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Default resolution caps for `vdr inspect`.
 pub const DEFAULT_FULL_FRAME_MAX_DIM: u32 = 1280;
@@ -84,6 +84,75 @@ impl VideoProfilePreset {
             Self::Screen => "screen",
             Self::Talking => "talking",
             Self::Action => "action",
+        }
+    }
+}
+
+/// Native-resolution temporal/flicker probe mode for `vdr index`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalProbeMode {
+    /// Disable native-resolution temporal probing (baseline v0.4.0 behavior).
+    Off,
+    /// Probe short native-resolution bursts on static, textured, or burst candidate scenes.
+    #[default]
+    Auto,
+    /// Probe every scene with a short native-resolution burst.
+    On,
+}
+
+impl TemporalProbeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::On => "on",
+        }
+    }
+}
+
+/// Temporal & spatial-illusion reveal transform for `vdr inspect --reveal`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum RevealMode {
+    /// Automatically score candidate transforms and output the clearest reveal.
+    Auto,
+    /// Mean consecutive native-res frame absdiff (reveals flicker/motion-contrast text).
+    Diff,
+    /// Temporal mean luminance across the window.
+    Mean,
+    /// Temporal standard deviation (variance map) across the window.
+    Std,
+    /// Pixel-wise temporal maximum luminance (motion trails).
+    Trails,
+    /// Static-background subtraction (`|mid_frame - temporal_mean|`).
+    BgSub,
+    /// Spatial low-pass "squint" blur + contrast stretch.
+    Squint,
+    /// Horizontal shift-diff scan for Magic Eye / stereogram patterns.
+    Stereogram,
+    /// Percentile luminance contrast stretch.
+    Contrast,
+    /// Side-by-side R / G / B channel separation.
+    RgbSplit,
+    /// Labeled diagnostic grid (normal, diff, mean, std, trails, squint).
+    Sheet,
+}
+
+impl RevealMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Diff => "diff",
+            Self::Mean => "mean",
+            Self::Std => "std",
+            Self::Trails => "trails",
+            Self::BgSub => "bg_sub",
+            Self::Squint => "squint",
+            Self::Stereogram => "stereogram",
+            Self::Contrast => "contrast",
+            Self::RgbSplit => "rgb_split",
+            Self::Sheet => "sheet",
         }
     }
 }
@@ -312,6 +381,8 @@ pub struct IndexConfig {
     pub whisper_lang: Option<String>,
     pub transcript_file: Option<PathBuf>,
     pub ocr_cmd: Option<String>,
+    pub temporal_probe: TemporalProbeMode,
+    pub temporal_window_sec: f64,
     pub no_cache: bool,
     pub cache_dir: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
@@ -336,6 +407,8 @@ impl Default for IndexConfig {
             whisper_lang: None,
             transcript_file: None,
             ocr_cmd: None,
+            temporal_probe: TemporalProbeMode::Auto,
+            temporal_window_sec: 1.0,
             no_cache: false,
             cache_dir: None,
             ffmpeg_path: None,
@@ -361,6 +434,9 @@ pub struct InspectConfig {
     pub max_pages: usize,
     pub tiles_per_page: usize,
     pub max_tiles: usize,
+    pub reveal: Option<RevealMode>,
+    pub window_sec: f64,
+    pub reveal_invert: Option<bool>,
     pub max_dim: Option<u32>,
     pub out_path: Option<PathBuf>,
     pub format: InspectFormat,
@@ -386,6 +462,9 @@ impl Default for InspectConfig {
             max_pages: 5,
             tiles_per_page: 9,
             max_tiles: 6,
+            reveal: None,
+            window_sec: 1.0,
+            reveal_invert: None,
             max_dim: None,
             out_path: None,
             format: InspectFormat::Json,

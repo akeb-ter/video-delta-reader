@@ -6,7 +6,8 @@ use clap::{Args, Parser, Subcommand};
 use video_delta_reader::cache::{cache_stats, clear_cache, resolve_cache_dir};
 use video_delta_reader::config::{
     DEFAULT_BUDGET_WARN, DEFAULT_MAX_TOKENS, DeltaProfile, DetailMode, IndexConfig, IndexLevel,
-    InspectConfig, InspectFormat, NormalizedRoi, PixelRect, VideoProfilePreset,
+    InspectConfig, InspectFormat, NormalizedRoi, PixelRect, RevealMode, TemporalProbeMode,
+    VideoProfilePreset,
 };
 use video_delta_reader::error::Result;
 use video_delta_reader::{check_environment, index_video, inspect_frame};
@@ -95,6 +96,14 @@ struct IndexArgs {
     #[arg(long, alias = "ocr-cmd")]
     ocr: Option<String>,
 
+    /// Native-resolution temporal/flicker probe mode (`off`, `auto`, or `on`).
+    #[arg(long, value_enum, default_value_t = TemporalProbeMode::Auto)]
+    temporal_probe: TemporalProbeMode,
+
+    /// Native-resolution temporal probe window duration in seconds (default 1.0).
+    #[arg(long, default_value_t = 1.0)]
+    window_sec: f64,
+
     /// Bypass cache read/write for this run.
     #[arg(long)]
     no_cache: bool,
@@ -156,6 +165,22 @@ struct InspectArgs {
     /// Maximum tiles included in `--auto` storyboard collage (1..=6).
     #[arg(long, default_value_t = 6)]
     max_tiles: usize,
+
+    /// Temporal or spatial-illusion reveal transform (`auto`, `diff`, `mean`, `std`, `trails`, `bg-sub`, `squint`, `stereogram`, `contrast`, `rgb-split`, `sheet`).
+    #[arg(long, value_enum)]
+    reveal: Option<RevealMode>,
+
+    /// Temporal window duration in seconds for `--reveal` transforms (default 1.0).
+    #[arg(long, default_value_t = 1.0)]
+    window_sec: f64,
+
+    /// Force-invert reveal grayscale polarity (`--invert` or `--no-invert`).
+    #[arg(long, conflicts_with = "no_invert")]
+    invert: bool,
+
+    /// Force non-inverted reveal grayscale polarity.
+    #[arg(long, conflicts_with = "invert")]
+    no_invert: bool,
 
     /// Normalized ROI crop `x,y,w,h` in 0.0..1.0 (matches `changed_roi` directly).
     #[arg(long, conflicts_with = "roi_px")]
@@ -263,6 +288,8 @@ fn run() -> Result<()> {
                 whisper_lang: args.whisper_lang,
                 transcript_file: args.transcript_file,
                 ocr_cmd: args.ocr,
+                temporal_probe: args.temporal_probe,
+                temporal_window_sec: args.window_sec,
                 no_cache: args.no_cache,
                 cache_dir: args.cache_dir,
                 ffmpeg_path: args.ffmpeg_path,
@@ -288,6 +315,13 @@ fn run() -> Result<()> {
             let time_sec = args
                 .time
                 .unwrap_or_else(|| args.times.first().copied().unwrap_or(0.0));
+            let reveal_invert = if args.invert {
+                Some(true)
+            } else if args.no_invert {
+                Some(false)
+            } else {
+                None
+            };
             let cfg = InspectConfig {
                 time_sec,
                 times_sec: args.times,
@@ -302,6 +336,9 @@ fn run() -> Result<()> {
                 max_pages: args.max_pages,
                 tiles_per_page: args.tiles_per_page,
                 max_tiles: args.max_tiles,
+                reveal: args.reveal,
+                window_sec: args.window_sec,
+                reveal_invert,
                 max_dim: args.max_dim,
                 out_path: args.out,
                 format: args.format,

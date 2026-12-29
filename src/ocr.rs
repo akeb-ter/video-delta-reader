@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use image::DynamicImage;
+
 use crate::config::PixelRect;
 use crate::error::{Result, VdrError};
-use crate::ffmpeg::{ToolPaths, extract_single_frame_png, find_on_path};
+use crate::ffmpeg::{ToolPaths, encode_capped_png, extract_single_frame_png, find_on_path};
 
 const MAX_OCR_SNIPPET_CHARS: usize = 200;
 
@@ -68,12 +70,57 @@ pub fn extract_ocr_batch(
         }
     }
 
-    let out = match backend {
+    let out = run_staged_ocr_batch(&staged, backend, ocr_cmd);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    out
+}
+
+/// Runs OCR directly on in-memory `(id, image)` pairs (used for temporal-reveal outputs).
+pub fn extract_ocr_on_images(
+    images: &[(usize, DynamicImage)],
+    ocr_cmd: &str,
+) -> Result<Vec<(usize, Option<String>)>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let is_auto = ocr_cmd.eq_ignore_ascii_case("auto");
+    let backend = if is_auto {
+        detect_ocr_backend()
+    } else {
+        Some("custom")
+    };
+    if is_auto && backend.is_none() {
+        return Ok(images.iter().map(|(id, _)| (*id, None)).collect());
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("vdr_ocr_mem_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let mut staged: Vec<(usize, PathBuf)> = Vec::with_capacity(images.len());
+    for (id, img) in images {
+        if let Ok(png) = encode_capped_png(img.clone(), 1568) {
+            let path = tmp_dir.join(format!("reveal_{id}.png"));
+            std::fs::write(&path, &png.bytes)?;
+            staged.push((*id, path));
+        }
+    }
+
+    let out = run_staged_ocr_batch(&staged, backend, ocr_cmd);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    out
+}
+
+fn run_staged_ocr_batch(
+    staged: &[(usize, PathBuf)],
+    backend: Option<&'static str>,
+    ocr_cmd: &str,
+) -> Result<Vec<(usize, Option<String>)>> {
+    match backend {
         #[cfg(target_os = "windows")]
-        Some("windows-ocr") => run_windows_ocr_batch(&staged),
+        Some("windows-ocr") => run_windows_ocr_batch(staged),
         _ => {
             let mut results = Vec::with_capacity(staged.len());
-            for (id, path) in &staged {
+            for (id, path) in staged {
                 let txt = match backend {
                     Some("tesseract") => run_tesseract(path)?,
                     #[cfg(target_os = "macos")]
@@ -85,10 +132,7 @@ pub fn extract_ocr_batch(
             }
             Ok(results)
         }
-    };
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    out
+    }
 }
 
 fn run_custom_ocr(ocr_cmd: &str, img_path: &Path) -> Result<Option<String>> {

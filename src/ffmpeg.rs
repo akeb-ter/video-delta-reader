@@ -353,6 +353,53 @@ impl RawFramePipeReader {
         Self::open_pix_fmt(tools, input, sample_fps, width, height, "rgb24", 3)
     }
 
+    /// Spawns FFmpeg to emit native-resolution, native-FPS rawvideo frames for a `[start_sec, start_sec + window_sec]` window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_native_window(
+        tools: &ToolPaths,
+        input: &Path,
+        start_sec: f64,
+        window_sec: f64,
+        width: u32,
+        height: u32,
+        roi_px: Option<crate::config::PixelRect>,
+        pix_fmt: &str,
+    ) -> Result<Self> {
+        let channels = match pix_fmt {
+            "rgb24" => 3usize,
+            _ => 1usize,
+        };
+        let frame_bytes = (width as usize) * (height as usize) * channels;
+        let vf = match roi_px {
+            Some(r) => format!("crop={}:{}:{}:{},format={pix_fmt}", r.w, r.h, r.x, r.y),
+            None => format!("format={pix_fmt}"),
+        };
+        let start_str = format!("{start_sec:.3}");
+        let win_str = format!("{window_sec:.3}");
+
+        let mut child = Command::new(&tools.ffmpeg)
+            .args([
+                "-v", "error", "-nostdin", "-ss", &start_str, "-t", &win_str, "-i",
+            ])
+            .arg(input)
+            .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| VdrError::InvalidInput("failed to attach ffmpeg stdout".into()))?;
+
+        Ok(Self {
+            child,
+            stdout: BufReader::with_capacity(frame_bytes.max(4096) * 2, stdout),
+            frame_bytes,
+            finished: false,
+        })
+    }
+
     fn open_pix_fmt(
         tools: &ToolPaths,
         input: &Path,
@@ -578,6 +625,18 @@ pub fn extract_single_frame_png(
 
 /// Packs 1–9 `(timestamp_sec, cropped_image)` tiles into a 1×N, 2×N, or 3×3 collage PNG capped at `max_dim`.
 pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<EncodedPng> {
+    let labeled: Vec<(String, DynamicImage)> = tiles
+        .iter()
+        .map(|(ts, im)| (format!("t={ts:.2}s"), im.clone()))
+        .collect();
+    pack_labeled_collage_png(&labeled, max_dim)
+}
+
+/// Packs 1–9 `(label, image)` tiles into a 1×N, 2×N, or 3×3 collage PNG capped at `max_dim`.
+pub fn pack_labeled_collage_png(
+    tiles: &[(String, DynamicImage)],
+    max_dim: u32,
+) -> Result<EncodedPng> {
     if tiles.is_empty() {
         return Err(VdrError::InvalidInput(
             "collage requires at least one frame".into(),
@@ -604,9 +663,9 @@ pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<E
         .unwrap_or(512)
         .min(target_cap);
 
-    let resized: Vec<(f64, image::RgbaImage)> = tiles
+    let resized: Vec<(&str, image::RgbaImage)> = tiles
         .iter()
-        .map(|(ts, im)| {
+        .map(|(label, im)| {
             let rgba = if im.width() > cell_w {
                 let new_h = ((im.height() as f64 * cell_w as f64 / im.width() as f64).round()
                     as u32)
@@ -615,7 +674,7 @@ pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<E
             } else {
                 im.to_rgba8()
             };
-            (*ts, rgba)
+            (label.as_str(), rgba)
         })
         .collect();
 
@@ -634,11 +693,11 @@ pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<E
     for (r, &row_h) in row_heights.iter().enumerate() {
         for c in 0..cols as usize {
             let idx = r * cols as usize + c;
-            let Some((ts, tile)) = resized.get(idx) else {
+            let Some((label, tile)) = resized.get(idx) else {
                 continue;
             };
             let x0 = GUTTER + c as u32 * (cell_w + GUTTER);
-            // Draw header bar and timestamp badge.
+            // Draw header bar and badge.
             fill_rect(
                 &mut canvas,
                 x0,
@@ -647,12 +706,11 @@ pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<E
                 HEADER_H,
                 [30, 41, 59, 255],
             );
-            let label = format!("t={ts:.2}s");
             draw_bitmap_label(
                 &mut canvas,
                 x0 + 6,
                 y_cursor + 4,
-                &label,
+                label,
                 [248, 250, 252, 255],
             );
             image::imageops::overlay(
@@ -668,7 +726,8 @@ pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<E
     encode_capped_png(DynamicImage::ImageRgba8(canvas), max_dim)
 }
 
-fn encode_capped_png(mut img: DynamicImage, max_dim: u32) -> Result<EncodedPng> {
+/// Resizes `img` if its longest edge exceeds `max_dim` (when `> 0`) and encodes PNG bytes.
+pub fn encode_capped_png(mut img: DynamicImage, max_dim: u32) -> Result<EncodedPng> {
     if max_dim > 0 {
         let longest = img.width().max(img.height());
         if longest > max_dim {
@@ -734,7 +793,7 @@ fn draw_bitmap_label(img: &mut image::RgbaImage, x0: u32, y0: u32, text: &str, c
 }
 
 const fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
+    match ch.to_ascii_lowercase() {
         '0' => [
             0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
         ],
@@ -765,17 +824,101 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         '9' => [
             0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
         ],
+        'a' => [
+            0b00100, 0b01010, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'b' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'c' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'd' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'e' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'f' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'g' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'h' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'i' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'j' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'k' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'l' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'm' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'n' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'o' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'p' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'r' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        's' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        't' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'u' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'v' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'w' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'x' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
         '.' => [
             0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
         ],
         '=' => [
             0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
         ],
-        't' => [
-            0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01001, 0b00110,
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
         ],
-        's' => [
-            0b00000, 0b00000, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110,
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        ':' => [
+            0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000,
         ],
         _ => [0; 7],
     }
