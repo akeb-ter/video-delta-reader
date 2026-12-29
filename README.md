@@ -6,9 +6,9 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
 
 `vdr` replaces brute-force frame dumping with a **zero-token Rust pre-pass** + **targeted ROI frame inspection**, optimized first for **coding tutorials and screen recordings**:
 
-1. **Local Pre-Pass (`vdr index`, 0 API tokens)**: Decodes aspect-preserving grayscale frames via `ffmpeg` (`320×180` landscape, `180×320` portrait), classifies video profiles (`auto|screen|talking|action`), suppresses flicker & false cinema scrolls, classifies audio (`speech|music|sfx|silent`), fetches multilingual subtitles (`--sub-lang`), and emits a compact JSON Event Stream.
+1. **Local Pre-Pass (`vdr index`, 0 API tokens)**: Decodes rotated-aware `rgb24` frames via `ffmpeg` (`320×180` landscape, `180×320` portrait), detects luma + pure-color changes, extracts zero-API pure-visual scene metadata (`visual.summary`, `colors`, `3×3` ASCII layout `grid`, `repeat_of` shot recurrence, `evolving` takes), classifies audio (`speech|music|sfx|silent`), and aligns multilingual subtitles.
 2. **Stage 1 — Index Read (~300–1,500 text tokens)**: The LLM reads the timeline (`chapters` → `scenes` → `events` with automatic token-budget protection for 1–3 hour videos).
-3. **Stage 2 — Zoom-On-Demand (`vdr inspect`)**: Run `vdr inspect --auto` on non-text/action videos for a 6-tile diverse storyboard collage in 1 image, or inspect exact `changed_roi` crops via `--times ... --collage` / `--roi`.
+3. **Stage 2 — Zoom-On-Demand (`vdr inspect`)**: Use `vdr inspect --whole` to cover every unique visual scene in paginated `3×3` storyboards (even with zero audio or text), `vdr inspect --auto` for a quick 6-tile digest, or `--roi` / `--collage` for crisp code crops.
 
 ---
 
@@ -73,8 +73,8 @@ vdr index tutorial.mp4 --detail edge --ocr auto --transcript-file tutorial.vtt
 # 3. Drill down into a specific window of a 2-hour recording
 vdr index long_workshop.mp4 --level events --start 1200 --end 1380
 
-# 4. Zero-timestamp visual storyboard for silent/action/cooking/vlog videos
-vdr inspect clip.mp4 --auto
+# 4. Inspect the WHOLE silent/textless video visually via paginated 3x3 sheets (skips repeat shots)
+vdr inspect clip.mp4 --whole --page all
 
 # 5. Pack 3 targeted ROI crops into one labeled Stage-2 collage image
 vdr inspect tutorial.mp4 --times 12.5,42.5,89.0 --rois "0.5,0.6,0.5,0.4;0,0.2,0.9,0.35;0,0,1,1" --collage
@@ -102,8 +102,9 @@ Add `--rubric benches/rubrics/example_coding_tutorial.json` (and optionally `--r
 
 - **v0.1.0**: Lean Rust CLI (`index`, `inspect`, `doctor`, `cache`), `SKILL.md`, OS cache, `yt-dlp` URL support, optional `whisper-rs`, and CI/CD release matrix ([archived benchmark](docs/reports/v0.1.0-youtube-benchmark.md)).
 - **v0.2.0**: `--ocr auto` (`tesseract` / Windows WinRT OCR / macOS Vision), `--collage` multi-ROI frame packing, cursor-jitter ROI filtering, index token compression, automatic YouTube subtitle fetching + rolling `.vtt` deduplication, and non-HLS stream resilience.
-- **v0.3.0 (Current)**: Universal video support (`--profile auto|screen|talking|action`, portrait `9:16` Shorts grids, anti-flicker smoothing, strict scroll gating), `vdr inspect --auto` storyboard collage, batched Windows OCR, exact midpoint subtitle attribution, `--sub-lang` multilingual captions, and pure-Rust `audio_tag` (`speech`/`music`/`sfx`/`silent`) + Whisper upgrades.
-- **v0.4.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
+- **v0.3.0**: Universal video support (`--profile auto|screen|talking|action`, portrait `9:16` Shorts grids, anti-flicker smoothing, strict scroll gating), `vdr inspect --auto` storyboard collage, batched Windows OCR, exact midpoint subtitle attribution, `--sub-lang` multilingual captions, and pure-Rust `audio_tag` (`speech`/`music`/`sfx`/`silent`) + Whisper upgrades.
+- **v0.4.0 (Current)**: Visual-only whole-video engine (`rgb24` chroma+luma delta, pure-visual scene `visual` swatches + `3×3` layout grid + `repeat_of` shot recurrence + `evolving` take exit keyframes), paginated `3×3` `vdr inspect --whole` storyboards, instant cache reuse pointer, rotated phone metadata fix, and sidecar cleanup.
+- **v0.5.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
 
 ## License
 

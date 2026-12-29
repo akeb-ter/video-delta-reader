@@ -180,6 +180,16 @@ struct FfprobeOutput {
 }
 
 #[derive(Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeTags {
+    rotate: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
@@ -188,6 +198,9 @@ struct FfprobeStream {
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     duration: Option<String>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+    tags: Option<FfprobeTags>,
 }
 
 #[derive(Deserialize)]
@@ -195,7 +208,19 @@ struct FfprobeFormat {
     duration: Option<String>,
 }
 
-/// Probes container duration, video resolution, FPS, codec, and audio presence via `ffprobe`.
+/// Computes effective display `(width, height)` swapping dimensions on `±90°` / `±270°` rotation.
+pub fn effective_display_dimensions(
+    width: u32,
+    height: u32,
+    rotation_deg: Option<i32>,
+) -> (u32, u32) {
+    match rotation_deg {
+        Some(deg) if deg.abs() % 180 == 90 => (height, width),
+        _ => (width, height),
+    }
+}
+
+/// Probes container duration, video resolution (display-rotated), FPS, codec, and audio presence via `ffprobe`.
 pub fn probe_video(tools: &ToolPaths, input: &Path) -> Result<VideoMeta> {
     let out = Command::new(&tools.ffprobe)
         .args([
@@ -252,10 +277,28 @@ pub fn probe_video(tools: &ToolPaths, input: &Path) -> Result<VideoMeta> {
         })
         .unwrap_or(30.0);
 
+    let rotation = video_stream
+        .side_data_list
+        .iter()
+        .find_map(|sd| sd.rotation.map(|r| r.round() as i32))
+        .or_else(|| {
+            video_stream
+                .tags
+                .as_ref()
+                .and_then(|t| t.rotate.as_deref())
+                .and_then(|r| r.trim().parse::<f64>().ok())
+                .map(|r| r.round() as i32)
+        });
+    let (width, height) = effective_display_dimensions(
+        video_stream.width.unwrap_or(0),
+        video_stream.height.unwrap_or(0),
+        rotation,
+    );
+
     Ok(VideoMeta {
         duration_sec,
-        width: video_stream.width.unwrap_or(0),
-        height: video_stream.height.unwrap_or(0),
+        width,
+        height,
         fps,
         has_audio,
         codec: video_stream
@@ -276,15 +319,18 @@ pub fn parse_fraction(raw: &str) -> Option<f64> {
     }
 }
 
-/// Streaming reader yielding fixed-size `width * height` 8-bit grayscale frames from FFmpeg.
-pub struct GrayFrameReader {
+/// Streaming reader yielding fixed-size 8-bit grayscale (`gray`) or 24-bit RGB (`rgb24`) frames from FFmpeg.
+pub struct RawFramePipeReader {
     child: Child,
     stdout: BufReader<ChildStdout>,
     frame_bytes: usize,
     finished: bool,
 }
 
-impl GrayFrameReader {
+pub type GrayFrameReader = RawFramePipeReader;
+pub type RgbFrameReader = RawFramePipeReader;
+
+impl RawFramePipeReader {
     /// Spawns FFmpeg to emit downscaled grayscale rawvideo frames at `sample_fps`.
     pub fn open(
         tools: &ToolPaths,
@@ -293,11 +339,35 @@ impl GrayFrameReader {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let vf = format!("fps={sample_fps},scale={width}:{height}:flags=area,format=gray");
+        Self::open_pix_fmt(tools, input, sample_fps, width, height, "gray", 1)
+    }
+
+    /// Spawns FFmpeg to emit downscaled `rgb24` rawvideo frames at `sample_fps`.
+    pub fn open_rgb24(
+        tools: &ToolPaths,
+        input: &Path,
+        sample_fps: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        Self::open_pix_fmt(tools, input, sample_fps, width, height, "rgb24", 3)
+    }
+
+    fn open_pix_fmt(
+        tools: &ToolPaths,
+        input: &Path,
+        sample_fps: f64,
+        width: u32,
+        height: u32,
+        pix_fmt: &str,
+        channels: usize,
+    ) -> Result<Self> {
+        let vf = format!("fps={sample_fps},scale={width}:{height}:flags=area,format={pix_fmt}");
+        let frame_bytes = (width as usize) * (height as usize) * channels;
         let mut child = Command::new(&tools.ffmpeg)
             .args(["-v", "error", "-nostdin", "-i"])
             .arg(input)
-            .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+            .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -309,8 +379,8 @@ impl GrayFrameReader {
 
         Ok(Self {
             child,
-            stdout: BufReader::with_capacity((width * height * 2) as usize, stdout),
-            frame_bytes: (width * height) as usize,
+            stdout: BufReader::with_capacity(frame_bytes * 2, stdout),
+            frame_bytes,
             finished: false,
         })
     }
@@ -356,7 +426,7 @@ impl GrayFrameReader {
     }
 }
 
-impl Drop for GrayFrameReader {
+impl Drop for RawFramePipeReader {
     fn drop(&mut self) {
         if !self.finished {
             let _ = self.child.kill();
@@ -506,7 +576,7 @@ pub fn extract_single_frame_png(
     encode_capped_png(img, max_dim)
 }
 
-/// Packs 1–6 `(timestamp_sec, cropped_image)` tiles into one labeled collage PNG capped at `max_dim`.
+/// Packs 1–9 `(timestamp_sec, cropped_image)` tiles into a 1×N, 2×N, or 3×3 collage PNG capped at `max_dim`.
 pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<EncodedPng> {
     if tiles.is_empty() {
         return Err(VdrError::InvalidInput(
@@ -518,18 +588,21 @@ pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<E
     const HEADER_H: u32 = 22;
     let cols = if tiles.len() <= 2 {
         tiles.len() as u32
-    } else {
+    } else if tiles.len() <= 4 {
         2
+    } else {
+        3
     };
     let rows = (tiles.len() as u32).div_ceil(cols);
 
-    // Uniform target tile width so mixed-aspect ROIs align cleanly in the grid.
+    // Target per-tile width fits cleanly inside 1568px without double-downscaling a 3x3 page.
+    let target_cap = if cols >= 3 { 512 } else { 780 };
     let cell_w = tiles
         .iter()
         .map(|(_, im)| im.width())
         .max()
-        .unwrap_or(640)
-        .min(780);
+        .unwrap_or(512)
+        .min(target_cap);
 
     let resized: Vec<(f64, image::RgbaImage)> = tiles
         .iter()
@@ -753,5 +826,21 @@ mod tests {
         assert!((ntsc - 29.97002997).abs() < 1e-4);
         assert_eq!(parse_fraction("60"), Some(60.0));
         assert_eq!(parse_fraction("0/0"), None);
+    }
+
+    #[test]
+    fn rotated_phone_stream_swaps_dimensions() {
+        assert_eq!(
+            effective_display_dimensions(1920, 1080, Some(-90)),
+            (1080, 1920)
+        );
+        assert_eq!(
+            effective_display_dimensions(1920, 1080, Some(270)),
+            (1080, 1920)
+        );
+        assert_eq!(
+            effective_display_dimensions(1920, 1080, Some(180)),
+            (1920, 1080)
+        );
     }
 }

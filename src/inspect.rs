@@ -1,27 +1,40 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
-use crate::cache::{bump_inspect_count, fast_file_fingerprint, resolve_cache_dir};
+use crate::cache::{
+    bump_inspect_count, fast_file_fingerprint, read_latest_cached_index, resolve_cache_dir,
+};
 use crate::config::{
     DEFAULT_FULL_FRAME_MAX_DIM, DEFAULT_ROI_MAX_DIM, IndexConfig, IndexLevel, InspectConfig,
     InspectFormat, NormalizedRoi, PixelRect,
 };
 use crate::error::{Result, VdrError};
 use crate::ffmpeg::{
-    ToolPaths, decode_single_frame_image, extract_single_frame_png, pack_collage_png, probe_video,
+    ToolPaths, VideoMeta, decode_single_frame_image, extract_single_frame_png, pack_collage_png,
+    probe_video,
 };
 use crate::source::resolve_source_with_options;
-use crate::timeline::TimelineEvent;
+use crate::timeline::{CachedIndex, TimelineEvent};
 
-/// Metadata for a single tile inside a `--collage` inspect image.
+/// Metadata for a single tile inside a collage or storyboard image.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CollageItemMeta {
     pub timestamp_sec: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roi_px: Option<PixelRect>,
+}
+
+/// Metadata for one rendered page of a `vdr inspect --whole` run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InspectPageMeta {
+    pub page: usize,
+    pub output_path: String,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub items: Vec<CollageItemMeta>,
 }
 
 /// Structured output returned by `vdr inspect`.
@@ -36,6 +49,12 @@ pub struct InspectOutput {
     pub roi_px: Option<PixelRect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collage_items: Option<Vec<CollageItemMeta>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Vec<InspectPageMeta>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_pages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_repeats: Option<usize>,
     pub max_dim_applied: u32,
     pub output_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,26 +65,33 @@ pub struct InspectOutput {
     pub budget_warning: Option<String>,
 }
 
-/// Extracts a high-res frame, ROI crop, multi-timestamp collage, or `--auto` storyboard.
+/// Extracts a single frame, ROI crop, collage, `--auto` overview, or `--whole` paginated storyboards.
 pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> {
     let cache_dir = resolve_cache_dir(cfg.cache_dir.as_deref())?;
     let source = resolve_source_with_options(input, &cache_dir, false)?;
     let tools = ToolPaths::discover(cfg.ffmpeg_path.as_deref(), cfg.ffprobe_path.as_deref())?;
     let meta = probe_video(&tools, &source.local_path)?;
+    let file_fp = fast_file_fingerprint(&source.local_path)?;
+
+    if cfg.whole_video {
+        return inspect_whole_video(
+            input,
+            &source.display_name,
+            &source.source_id,
+            &source.local_path,
+            &meta,
+            &tools,
+            &cache_dir,
+            &file_fp,
+            cfg,
+        );
+    }
 
     let (times, auto_rois): (Vec<f64>, Vec<Option<NormalizedRoi>>) = if cfg.auto_storyboard {
         let max_tiles = cfg.max_tiles.clamp(1, 6);
-        let idx_cfg = IndexConfig {
-            level: IndexLevel::Scenes,
-            no_subs: true,
-            cache_dir: cfg.cache_dir.clone(),
-            ffmpeg_path: cfg.ffmpeg_path.clone(),
-            ffprobe_path: cfg.ffprobe_path.clone(),
-            ..Default::default()
-        };
-        let index = crate::index_video(input, &idx_cfg)?;
-        let picked =
-            pick_auto_storyboard_targets(&index.events, index.meta.duration_sec, max_tiles);
+        let (scenes, dur) =
+            load_or_build_scenes(input, &cache_dir, &file_fp, cfg, meta.duration_sec)?;
+        let picked = pick_auto_storyboard_targets(&scenes, dur, max_tiles);
         let ts = picked.iter().map(|(t, _)| *t).collect();
         let rs = picked.into_iter().map(|(_, r)| r).collect();
         (ts, rs)
@@ -75,9 +101,9 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         (cfg.times_sec.clone(), Vec::new())
     };
 
-    if times.len() > 6 {
+    if times.len() > 9 {
         return Err(VdrError::InvalidInput(format!(
-            "collage inspect supports at most 6 timestamps per call, got {}",
+            "single collage inspect supports at most 9 timestamps (use --whole for full paginated sheets), got {}",
             times.len()
         )));
     }
@@ -96,7 +122,6 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
     }
 
     let is_collage = cfg.auto_storyboard || cfg.collage || times.len() > 1;
-    let file_fp = fast_file_fingerprint(&source.local_path)?;
 
     let (encoded, primary_roi_px, collage_items, default_name, max_dim, primary_ts) = if is_collage
     {
@@ -184,6 +209,9 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         frame_height: encoded.height,
         roi_px: primary_roi_px,
         collage_items,
+        pages: None,
+        total_pages: None,
+        skipped_repeats: None,
         max_dim_applied: max_dim,
         output_path: out_path.display().to_string(),
         base64_png,
@@ -191,6 +219,220 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         budget_warn_threshold: cfg.budget_warn,
         budget_warning,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_whole_video(
+    input: &str,
+    display_name: &str,
+    source_id: &str,
+    local_path: &Path,
+    meta: &VideoMeta,
+    tools: &ToolPaths,
+    cache_dir: &Path,
+    file_fp: &str,
+    cfg: &InspectConfig,
+) -> Result<InspectOutput> {
+    let (scenes, dur) = load_or_build_scenes(input, cache_dir, file_fp, cfg, meta.duration_sec)?;
+    let (targets, skipped_repeats) = build_whole_video_targets(&scenes, dur, cfg.include_repeats);
+    let per_page = cfg.tiles_per_page.clamp(1, 9);
+    let chunks: Vec<&[f64]> = targets.chunks(per_page).collect();
+    let total_pages = chunks.len().max(1);
+    let selected_pages =
+        parse_page_selector(cfg.page.as_deref(), total_pages, cfg.max_pages.max(1))?;
+
+    let cap = cfg.max_dim.unwrap_or(DEFAULT_ROI_MAX_DIM);
+    let roi_px = resolve_effective_roi(cfg, meta.width, meta.height)?;
+    let mut rendered_pages = Vec::with_capacity(selected_pages.len());
+    let mut first_base64 = None;
+    let mut inspect_count = 0u32;
+
+    for &page_num in &selected_pages {
+        let slice = chunks[page_num - 1];
+        let mut tiles = Vec::with_capacity(slice.len());
+        let mut items = Vec::with_capacity(slice.len());
+        for &ts in slice {
+            let img = decode_single_frame_image(tools, local_path, ts, roi_px)?;
+            tiles.push((ts, img));
+            items.push(CollageItemMeta {
+                timestamp_sec: ts,
+                roi_px,
+            });
+        }
+        let png = pack_collage_png(&tiles, cap)?;
+        let out_path = whole_page_output_path(
+            cfg.out_path.as_deref(),
+            cache_dir,
+            source_id,
+            page_num,
+            selected_pages.len(),
+        )?;
+        if let Some(parent) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&out_path, &png.bytes)?;
+        if first_base64.is_none() && cfg.format == InspectFormat::Base64 {
+            first_base64 = Some(BASE64.encode(&png.bytes));
+        }
+        inspect_count = bump_inspect_count(cache_dir, file_fp)?;
+        rendered_pages.push(InspectPageMeta {
+            page: page_num,
+            output_path: out_path.display().to_string(),
+            frame_width: png.width,
+            frame_height: png.height,
+            items,
+        });
+    }
+
+    let budget_warning = if selected_pages.len() < total_pages {
+        Some(format!(
+            "showing {} of {total_pages} storyboard pages (use `--page {}-{} ` for remaining scenes)",
+            selected_pages.len(),
+            selected_pages.last().copied().unwrap_or(1) + 1,
+            total_pages
+        ))
+    } else {
+        None
+    };
+
+    let primary = rendered_pages
+        .first()
+        .cloned()
+        .ok_or_else(|| VdrError::InvalidInput("no storyboard pages selected".into()))?;
+
+    Ok(InspectOutput {
+        source: display_name.to_string(),
+        timestamp_sec: targets.first().copied().unwrap_or(0.0),
+        source_resolution: format!("{}x{}", meta.width, meta.height),
+        frame_width: primary.frame_width,
+        frame_height: primary.frame_height,
+        roi_px,
+        collage_items: Some(primary.items.clone()),
+        pages: Some(rendered_pages),
+        total_pages: Some(total_pages),
+        skipped_repeats: Some(skipped_repeats),
+        max_dim_applied: cap,
+        output_path: primary.output_path,
+        base64_png: first_base64,
+        inspect_count,
+        budget_warn_threshold: cfg.budget_warn,
+        budget_warning,
+    })
+}
+
+fn load_or_build_scenes(
+    input: &str,
+    cache_dir: &Path,
+    file_fp: &str,
+    cfg: &InspectConfig,
+    fallback_dur: f64,
+) -> Result<(Vec<TimelineEvent>, f64)> {
+    if let Some(cached) = read_latest_cached_index::<CachedIndex>(cache_dir, file_fp)? {
+        return Ok((cached.scenes, cached.duration_sec.max(fallback_dur)));
+    }
+    let idx_cfg = IndexConfig {
+        level: IndexLevel::Scenes,
+        no_subs: true,
+        cache_dir: cfg.cache_dir.clone(),
+        ffmpeg_path: cfg.ffmpeg_path.clone(),
+        ffprobe_path: cfg.ffprobe_path.clone(),
+        ..Default::default()
+    };
+    let index = crate::index_video(input, &idx_cfg)?;
+    Ok((index.events, index.meta.duration_sec.max(fallback_dur)))
+}
+
+/// Builds complete non-redundant timestamps covering every unique scene (plus exit frames for slow evolving scenes).
+pub fn build_whole_video_targets(
+    scenes: &[TimelineEvent],
+    duration_sec: f64,
+    include_repeats: bool,
+) -> (Vec<f64>, usize) {
+    if scenes.is_empty() {
+        return (vec![(duration_sec * 0.25).max(0.0)], 0);
+    }
+    let mut targets = Vec::new();
+    let mut skipped_repeats = 0usize;
+    for sc in scenes {
+        let is_repeat = sc.visual.as_ref().and_then(|v| v.repeat_of).is_some();
+        if is_repeat && !include_repeats {
+            skipped_repeats += 1;
+            continue;
+        }
+        targets.push(sc.suggested_ts);
+        if let Some(end_ts) = sc.end_suggested_ts
+            && (end_ts - sc.suggested_ts).abs() >= 2.0
+        {
+            targets.push(end_ts);
+        }
+    }
+    if targets.is_empty() {
+        targets.push(scenes[0].suggested_ts);
+    }
+    (targets, skipped_repeats)
+}
+
+fn parse_page_selector(
+    spec: Option<&str>,
+    total_pages: usize,
+    max_pages: usize,
+) -> Result<Vec<usize>> {
+    let raw = spec.unwrap_or("all").trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+        let cap = total_pages.min(max_pages.max(1));
+        return Ok((1..=cap).collect());
+    }
+    if let Some((a_str, b_str)) = raw.split_once('-') {
+        let a: usize = a_str
+            .trim()
+            .parse()
+            .map_err(|_| VdrError::InvalidInput(format!("invalid page range '{raw}'")))?;
+        let b: usize = b_str
+            .trim()
+            .parse()
+            .map_err(|_| VdrError::InvalidInput(format!("invalid page range '{raw}'")))?;
+        if a == 0 || b < a || a > total_pages {
+            return Err(VdrError::InvalidInput(format!(
+                "page range '{raw}' out of bounds (total_pages={total_pages})"
+            )));
+        }
+        let end = b.min(total_pages);
+        return Ok((a..=end).collect());
+    }
+    let page: usize = raw
+        .parse()
+        .map_err(|_| VdrError::InvalidInput(format!("invalid page number '{raw}'")))?;
+    if page == 0 || page > total_pages {
+        return Err(VdrError::InvalidInput(format!(
+            "requested page {page} exceeds total_pages {total_pages}"
+        )));
+    }
+    Ok(vec![page])
+}
+
+fn whole_page_output_path(
+    out_opt: Option<&Path>,
+    cache_dir: &Path,
+    source_id: &str,
+    page: usize,
+    rendered_count: usize,
+) -> Result<PathBuf> {
+    if let Some(p) = out_opt {
+        if rendered_count <= 1 {
+            return Ok(p.to_path_buf());
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("storyboard");
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png");
+        let parent = p.parent().unwrap_or_else(|| Path::new(""));
+        return Ok(parent.join(format!("{stem}_p{page}.{ext}")));
+    }
+    let dir = cache_dir.join("frames");
+    std::fs::create_dir_all(&dir)?;
+    let prefix: String = source_id.chars().take(12).collect();
+    Ok(dir.join(format!("{prefix}_whole_p{page}.png")))
 }
 
 /// Computes pixel ROI from either normalized `roi` or raw `roi_px`.
@@ -225,8 +467,7 @@ fn default_frame_path(
     Ok(dir.join(format!("{prefix}_{ts_ms}ms_{roi_tag}.png")))
 }
 
-/// Picks up to `max_tiles` temporally diverse, settled scene keyframes across the video
-/// for zero-guesswork visual overview of general/non-text recordings.
+/// Picks up to `max_tiles` temporally diverse, settled non-repeat scene keyframes across the video.
 pub fn pick_auto_storyboard_targets(
     events: &[TimelineEvent],
     duration_sec: f64,
@@ -236,8 +477,17 @@ pub fn pick_auto_storyboard_targets(
     if events.is_empty() {
         return vec![((duration_sec * 0.25).max(0.0), None)];
     }
-    if events.len() <= limit {
-        return events.iter().map(|e| (e.suggested_ts, None)).collect();
+    let unique: Vec<&TimelineEvent> = events
+        .iter()
+        .filter(|e| e.visual.as_ref().and_then(|v| v.repeat_of).is_none())
+        .collect();
+    let pool: Vec<&TimelineEvent> = if unique.is_empty() {
+        events.iter().collect()
+    } else {
+        unique
+    };
+    if pool.len() <= limit {
+        return pool.iter().map(|e| (e.suggested_ts, None)).collect();
     }
 
     let mut chosen: Vec<usize> = vec![0];
@@ -245,13 +495,13 @@ pub fn pick_auto_storyboard_targets(
     while chosen.len() < limit {
         let mut best_idx = None;
         let mut best_score = -1.0f64;
-        for (i, ev) in events.iter().enumerate() {
+        for (i, ev) in pool.iter().enumerate() {
             if chosen.contains(&i) {
                 continue;
             }
             let min_dist = chosen
                 .iter()
-                .map(|&c| (ev.suggested_ts - events[c].suggested_ts).abs() / norm_dur)
+                .map(|&c| (ev.suggested_ts - pool[c].suggested_ts).abs() / norm_dur)
                 .min_by(f64::total_cmp)
                 .unwrap_or(0.0);
             let salience = 0.3 + ev.peak_tile_score.min(1.0) * 0.7;
@@ -269,7 +519,7 @@ pub fn pick_auto_storyboard_targets(
     chosen.sort_unstable();
     chosen
         .into_iter()
-        .map(|i| (events[i].suggested_ts, None))
+        .map(|i| (pool[i].suggested_ts, None))
         .collect()
 }
 
@@ -298,25 +548,13 @@ mod tests {
     fn resolves_normalized_and_pixel_rois() {
         let cfg_norm = InspectConfig {
             time_sec: 1.0,
-            times_sec: Vec::new(),
             roi: Some(NormalizedRoi {
                 x: 0.5,
                 y: 0.0,
                 w: 0.5,
                 h: 0.5,
             }),
-            rois: Vec::new(),
-            roi_px: None,
-            collage: false,
-            auto_storyboard: false,
-            max_tiles: 6,
-            max_dim: None,
-            out_path: None,
-            format: InspectFormat::Json,
-            budget_warn: 5,
-            cache_dir: None,
-            ffmpeg_path: None,
-            ffprobe_path: None,
+            ..Default::default()
         };
         assert_eq!(
             resolve_effective_roi(&cfg_norm, 1920, 1080).unwrap(),

@@ -311,14 +311,23 @@ fn find_cached_media(media_dir: &Path, prefix: &str) -> Result<Option<PathBuf>> 
         if !path.is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(prefix)
-            && !name.ends_with(".part")
-            && !name.ends_with(".ytdl")
-            && !name.ends_with(".tmp")
-            && !name.ends_with(".vtt")
-            && !name.ends_with(".srt")
-        {
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_sidecar = [
+            ".part",
+            ".ytdl",
+            ".tmp",
+            ".vtt",
+            ".srt",
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp",
+            ".json",
+            ".description",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+        if lower.starts_with(&prefix.to_ascii_lowercase()) && !is_sidecar {
             return Ok(Some(path));
         }
     }

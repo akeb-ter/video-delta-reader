@@ -11,10 +11,12 @@ use crate::error::{Result, VdrError};
 
 const PARTIAL_HASH_CHUNK: usize = 64 * 1024;
 
-/// Tracks per-video `vdr inspect` call counts for soft budget warnings.
+/// Tracks per-video `vdr inspect` state and latest index cache key for instant reuse.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct InspectState {
     pub inspect_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_index_key: Option<String>,
 }
 
 /// Summary returned by `vdr cache list`.
@@ -137,7 +139,65 @@ pub fn write_cached_json<T: Serialize>(cache_dir: &Path, key: &str, value: &T) -
     let tmp_path = dir.join(format!("{key}.{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec(value)?;
     std::fs::write(&tmp_path, bytes)?;
-    std::fs::rename(&tmp_path, &final_path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+            std::fs::rename(&tmp_path, &final_path)?;
+        } else {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+/// Records the latest index cache key associated with `file_fp` so `inspect --auto/--whole`
+/// can reuse existing cached analysis regardless of flags used when indexing.
+pub fn write_last_index_key(cache_dir: &Path, file_fp: &str, key: &str) -> Result<()> {
+    let dir = cache_dir.join("state");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{file_fp}.json"));
+    let mut state = read_inspect_state(&path);
+    state.last_index_key = Some(key.to_string());
+    write_inspect_state(&dir, &path, file_fp, &state)
+}
+
+/// Reads the most recently cached index for `file_fp`, if still present on disk.
+pub fn read_latest_cached_index<T: for<'de> Deserialize<'de>>(
+    cache_dir: &Path,
+    file_fp: &str,
+) -> Result<Option<T>> {
+    let path = cache_dir.join("state").join(format!("{file_fp}.json"));
+    let state = read_inspect_state(&path);
+    if let Some(key) = state.last_index_key
+        && let Some(val) = read_cached_json::<T>(cache_dir, &key)?
+    {
+        return Ok(Some(val));
+    }
+    Ok(None)
+}
+
+fn read_inspect_state(path: &Path) -> InspectState {
+    if path.is_file() {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<InspectState>(&b).ok())
+            .unwrap_or_default()
+    } else {
+        InspectState::default()
+    }
+}
+
+fn write_inspect_state(dir: &Path, path: &Path, file_fp: &str, state: &InspectState) -> Result<()> {
+    let tmp = dir.join(format!("{file_fp}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(state)?)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)?;
+        } else {
+            return Err(err.into());
+        }
+    }
     Ok(())
 }
 
@@ -146,18 +206,9 @@ pub fn bump_inspect_count(cache_dir: &Path, file_fp: &str) -> Result<u32> {
     let dir = cache_dir.join("state");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{file_fp}.json"));
-    let mut state = if path.is_file() {
-        std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<InspectState>(&b).ok())
-            .unwrap_or_default()
-    } else {
-        InspectState::default()
-    };
+    let mut state = read_inspect_state(&path);
     state.inspect_count = state.inspect_count.saturating_add(1);
-    let tmp = dir.join(format!("{file_fp}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(&state)?)?;
-    std::fs::rename(&tmp, &path)?;
+    write_inspect_state(&dir, &path, file_fp, &state)?;
     Ok(state.inspect_count)
 }
 

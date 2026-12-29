@@ -17,12 +17,12 @@ use std::path::Path;
 use crate::audio::analyze_audio;
 use crate::cache::{
     compute_index_cache_key, fast_file_fingerprint, read_cached_json, resolve_cache_dir,
-    write_cached_json,
+    write_cached_json, write_last_index_key,
 };
 use crate::config::{DeltaProfile, IndexConfig};
 use crate::delta::DeltaAnalyzer;
 use crate::error::{Result, VdrError};
-use crate::ffmpeg::{DoctorReport, GrayFrameReader, ToolPaths, probe_video, run_doctor};
+use crate::ffmpeg::{DoctorReport, RgbFrameReader, ToolPaths, probe_video, run_doctor};
 use crate::inspect::InspectOutput;
 use crate::source::resolve_source_full;
 use crate::timeline::{CachedIndex, VideoIndexResponse, build_cached_index, project_index};
@@ -52,6 +52,7 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
     if !cfg.no_cache
         && let Some(cached) = read_cached_json::<CachedIndex>(&cache_dir, &cache_key)?
     {
+        let _ = write_last_index_key(&cache_dir, &file_fp, &cache_key);
         return project_index(&cached, cfg, true);
     }
 
@@ -63,7 +64,7 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
         cfg.profile.clone()
     };
 
-    let mut frame_reader = GrayFrameReader::open(
+    let mut frame_reader = RgbFrameReader::open_rgb24(
         &tools,
         &source.local_path,
         cfg.sample_fps,
@@ -73,7 +74,7 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
     let mut analyzer = DeltaAnalyzer::new(eff_profile.clone(), cfg.detail, cfg.sample_fps);
     let mut frame_buf = Vec::new();
     while frame_reader.next_frame(&mut frame_buf)? {
-        analyzer.push_frame(&frame_buf);
+        analyzer.push_rgb_frame(&frame_buf);
     }
     let delta = analyzer.finish();
 
@@ -99,6 +100,7 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
 
     if !cfg.no_cache {
         write_cached_json(&cache_dir, &cache_key, &cached)?;
+        write_last_index_key(&cache_dir, &file_fp, &cache_key)?;
     }
 
     project_index(&cached, cfg, false)

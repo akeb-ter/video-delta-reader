@@ -111,20 +111,10 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
         video_str,
         &InspectConfig {
             time_sec: 5.0,
-            times_sec: Vec::new(),
-            roi: None,
-            rois: Vec::new(),
-            roi_px: None,
-            collage: false,
-            auto_storyboard: false,
-            max_tiles: 6,
-            max_dim: None,
             out_path: Some(full_png.clone()),
             format: InspectFormat::Json,
-            budget_warn: 5,
             cache_dir: Some(cache_dir.clone()),
-            ffmpeg_path: None,
-            ffprobe_path: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -138,25 +128,15 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
         video_str,
         &InspectConfig {
             time_sec: 5.0,
-            times_sec: Vec::new(),
             roi: Some(NormalizedRoi {
                 x: 0.5,
                 y: 0.5,
                 w: 0.5,
                 h: 0.5,
             }),
-            rois: Vec::new(),
-            roi_px: None,
-            collage: false,
-            auto_storyboard: false,
-            max_tiles: 6,
-            max_dim: None,
             out_path: Some(roi_png.clone()),
-            format: InspectFormat::Json,
-            budget_warn: 5,
             cache_dir: Some(cache_dir.clone()),
-            ffmpeg_path: None,
-            ffprobe_path: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -171,7 +151,6 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
         &InspectConfig {
             time_sec: 1.0,
             times_sec: vec![1.0, 5.0],
-            roi: None,
             rois: vec![
                 NormalizedRoi {
                     x: 0.0,
@@ -186,17 +165,10 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
                     h: 0.5,
                 },
             ],
-            roi_px: None,
             collage: true,
-            auto_storyboard: false,
-            max_tiles: 6,
-            max_dim: None,
             out_path: Some(collage_png.clone()),
-            format: InspectFormat::Json,
-            budget_warn: 5,
             cache_dir: Some(cache_dir.clone()),
-            ffmpeg_path: None,
-            ffprobe_path: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -208,21 +180,11 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
     let auto_out = inspect_frame(
         video_str,
         &InspectConfig {
-            time_sec: 0.0,
-            times_sec: Vec::new(),
-            roi: None,
-            rois: Vec::new(),
-            roi_px: None,
-            collage: false,
             auto_storyboard: true,
             max_tiles: 3,
-            max_dim: None,
             out_path: Some(auto_png.clone()),
-            format: InspectFormat::Json,
-            budget_warn: 5,
-            cache_dir: Some(cache_dir),
-            ffmpeg_path: None,
-            ffprobe_path: None,
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -233,4 +195,19 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
             .is_some_and(|v| !v.is_empty())
     );
     assert!(auto_png.is_file());
+
+    // Whole-video paginated storyboard inspects non-repeat scenes using cached index cleanly.
+    let whole_png = tmp.path().join("whole.png");
+    let whole_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            whole_video: true,
+            out_path: Some(whole_png.clone()),
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(whole_out.total_pages.unwrap_or(0) >= 1);
+    assert!(whole_png.is_file());
 }

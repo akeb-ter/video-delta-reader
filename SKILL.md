@@ -48,14 +48,19 @@ Use the JSON fields to decide **which exact second** and **which screen region**
 - `changed_roi`: Normalized `[x, y, w, h]` (`0.0..1.0`) bounding box of what changed.
 - `change_pattern`: `full_cut`, `scroll`, `local_edit`, `minor`, or `static`.
 - `peak_tile_score` / `motion_score`: High `peak_tile_score` with low `motion_score` signals a localized edit (e.g., terminal output or a few lines of code).
-- `audio_peak_db` / `silence_spans` / `transcript` / `ocr_snippet`: Cross-reference speech cues or silent visual bursts.
+- `visual`: Pure-visual descriptor computed zero-API from pixel telemetry (`summary` like `"dark/flat_ui"`, top-2 `colors`, `3×3` ASCII `grid`, `repeat_of` shot recurrence ID, and `evolving` long-take flag) — lets you understand scene transitions even with zero audio or text.
+- `audio_peak_db` / `audio_tag` / `silence_spans` / `transcript` / `ocr_snippet`: Cross-reference speech, music, SFX, or OCR cues when present.
 
 ### Step 3 — Zoom-On-Demand (Budget: Max 3–5 Frames Per Query)
 
 Inspect only the timestamps that require visual verification (reading code, compiler errors, UI labels):
 
 ```bash
-# Auto-storyboard for silent or non-text videos (cooking, vlogs, action, nature):
+# Full-video pure-visual inspection (zero audio/text required):
+# Renders paginated 3x3 sheets covering all visually distinct scenes (skips repeat_of shots by default):
+vdr inspect "<video>" --whole --format json
+
+# Quick 6-tile overview collage:
 vdr inspect "<video>" --auto --max-tiles 6 --format json
 
 # Or inspect specific settled ROI crops into one collage:

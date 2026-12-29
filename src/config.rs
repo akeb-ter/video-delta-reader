@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VdrError};
 
 /// Current JSON Event Stream schema version.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Default resolution caps for `vdr inspect`.
 pub const DEFAULT_FULL_FRAME_MAX_DIM: u32 = 1280;
@@ -355,6 +355,11 @@ pub struct InspectConfig {
     pub roi_px: Option<PixelRect>,
     pub collage: bool,
     pub auto_storyboard: bool,
+    pub whole_video: bool,
+    pub include_repeats: bool,
+    pub page: Option<String>,
+    pub max_pages: usize,
+    pub tiles_per_page: usize,
     pub max_tiles: usize,
     pub max_dim: Option<u32>,
     pub out_path: Option<PathBuf>,
@@ -363,6 +368,33 @@ pub struct InspectConfig {
     pub cache_dir: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
     pub ffprobe_path: Option<PathBuf>,
+}
+
+impl Default for InspectConfig {
+    fn default() -> Self {
+        Self {
+            time_sec: 0.0,
+            times_sec: Vec::new(),
+            roi: None,
+            rois: Vec::new(),
+            roi_px: None,
+            collage: false,
+            auto_storyboard: false,
+            whole_video: false,
+            include_repeats: false,
+            page: None,
+            max_pages: 5,
+            tiles_per_page: 9,
+            max_tiles: 6,
+            max_dim: None,
+            out_path: None,
+            format: InspectFormat::Json,
+            budget_warn: DEFAULT_BUDGET_WARN,
+            cache_dir: None,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        }
+    }
 }
 
 /// Rounds floating-point telemetry cleanly to 4 decimal places.

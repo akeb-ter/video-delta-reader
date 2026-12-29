@@ -122,7 +122,7 @@ struct InspectArgs {
     input: String,
 
     /// Single timestamp in seconds to extract.
-    #[arg(long, required_unless_present_any = ["times", "auto"])]
+    #[arg(long, required_unless_present_any = ["times", "auto", "whole"])]
     time: Option<f64>,
 
     /// Comma-separated timestamps (e.g. `12.5,45.0,88.5`) to pack into one collage image.
@@ -132,6 +132,26 @@ struct InspectArgs {
     /// Automatically pick up to `--max-tiles` diverse settled scene keyframes into 1 storyboard collage.
     #[arg(long)]
     auto: bool,
+
+    /// Inspect the entire video visually using paginated 3x3 storyboards (skips repeat shots by default).
+    #[arg(long)]
+    whole: bool,
+
+    /// Include repeat_of duplicate scenes when running `--whole`.
+    #[arg(long)]
+    include_repeats: bool,
+
+    /// Page selector for `--whole` ('all', '2', or '1-3').
+    #[arg(long)]
+    page: Option<String>,
+
+    /// Maximum storyboard pages rendered in one `--whole` call.
+    #[arg(long, default_value_t = 5)]
+    max_pages: usize,
+
+    /// Tiles per `--whole` storyboard page (up to 9 = 3x3).
+    #[arg(long, default_value_t = 9)]
+    tiles_per_page: usize,
 
     /// Maximum tiles included in `--auto` storyboard collage (1..=6).
     #[arg(long, default_value_t = 6)]
@@ -276,6 +296,11 @@ fn run() -> Result<()> {
                 roi_px,
                 collage: args.collage,
                 auto_storyboard: args.auto,
+                whole_video: args.whole,
+                include_repeats: args.include_repeats,
+                page: args.page,
+                max_pages: args.max_pages,
+                tiles_per_page: args.tiles_per_page,
                 max_tiles: args.max_tiles,
                 max_dim: args.max_dim,
                 out_path: args.out,

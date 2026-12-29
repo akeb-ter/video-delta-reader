@@ -7,7 +7,9 @@ use crate::audio::{
     transcript_in_span,
 };
 use crate::config::{IndexConfig, IndexLevel, SCHEMA_VERSION, VideoProfilePreset, round4};
-use crate::delta::{ChangePattern, DeltaAnalysis, FrameDeltaSample, pick_settled_timestamp};
+use crate::delta::{
+    ChangePattern, DeltaAnalysis, FrameDeltaSample, hist_l1_slice, pick_settled_timestamp,
+};
 use crate::error::Result;
 use crate::ffmpeg::{ToolPaths, VideoMeta};
 use crate::ocr::extract_ocr_batch;
@@ -62,6 +64,19 @@ pub struct AudioSummary {
     pub silence_spans: Vec<[f64; 2]>,
 }
 
+/// Pure-visual summary computed zero-API from pixel telemetry (`v4` schema).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VisualSummary {
+    pub summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub colors: Vec<String>,
+    pub grid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_of: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evolving: Option<bool>,
+}
+
 /// Single event, scene, or chapter in the JSON Event Stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TimelineEvent {
@@ -76,6 +91,10 @@ pub struct TimelineEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_roi: Option<[f64; 4]>,
     pub suggested_ts: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_suggested_ts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual: Option<VisualSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_peak_db: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +163,7 @@ pub fn build_cached_index(
         audio,
         cfg.profile.settle_delta_threshold,
         min_scene_sec,
+        &detected_profile,
     );
 
     if let Some(ocr_cmd) = &cfg.ocr_cmd {
@@ -440,6 +460,8 @@ fn build_events(
             change_pattern: dominant.pattern,
             changed_roi: union_roi,
             suggested_ts,
+            end_suggested_ts: None,
+            visual: None,
             audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
             audio_tag: classify_audio_span(&audio.windows, start, end),
             transcript: transcript_in_span(&audio.segments, start, end, is_final),
@@ -495,6 +517,7 @@ fn build_scenes(
     audio: &AudioAnalysis,
     settle_threshold: f64,
     min_scene_sec: f64,
+    detected_profile: &str,
 ) -> Vec<TimelineEvent> {
     if samples.is_empty() {
         return Vec::new();
@@ -577,6 +600,35 @@ fn build_scenes(
             };
             let _ = dt;
 
+            let anchor_sample = samples
+                .iter()
+                .min_by(|a, b| {
+                    (a.timestamp - suggested_ts)
+                        .abs()
+                        .total_cmp(&(b.timestamp - suggested_ts).abs())
+                })
+                .unwrap_or(&samples[scene_start_idx]);
+            let start_hist = &samples[scene_start_idx].visual.hist_vec;
+            let end_hist = &samples[end_idx].visual.hist_vec;
+            let is_evolving = (end - start) >= 25.0 && hist_l1_slice(start_hist, end_hist) >= 0.25;
+            let end_suggested_ts = if is_evolving {
+                Some(round4(pick_settled_timestamp(
+                    samples,
+                    end_idx.saturating_sub(4).max(scene_start_idx),
+                    end_idx,
+                    settle_threshold,
+                )))
+            } else {
+                None
+            };
+            let visual = Some(VisualSummary {
+                summary: anchor_sample.visual.brightness_style.clone(),
+                colors: anchor_sample.visual.colors.clone(),
+                grid: anchor_sample.visual.grid.clone(),
+                repeat_of: None,
+                evolving: is_evolving.then_some(true),
+            });
+
             scenes.push(TimelineEvent {
                 id: next_id,
                 start,
@@ -587,6 +639,8 @@ fn build_scenes(
                 change_pattern: dominant.pattern,
                 changed_roi,
                 suggested_ts,
+                end_suggested_ts,
+                visual,
                 audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
                 audio_tag: classify_audio_span(&audio.windows, start, end),
                 transcript: transcript_in_span(&audio.segments, start, end, is_end),
@@ -599,10 +653,63 @@ fn build_scenes(
         }
     }
 
-    if min_scene_sec > 0.0 {
+    let mut out = if min_scene_sec > 0.0 {
         coalesce_short_scenes(scenes, min_scene_sec, audio)
     } else {
         scenes
+    };
+    if detected_profile != "screen" {
+        mark_repeat_scenes(&mut out, samples);
+    }
+    out
+}
+
+fn mark_repeat_scenes(scenes: &mut [TimelineEvent], samples: &[FrameDeltaSample]) {
+    if scenes.len() <= 1 || samples.is_empty() {
+        return;
+    }
+    let scene_hists: Vec<&[f64]> = scenes
+        .iter()
+        .map(|sc| {
+            samples
+                .iter()
+                .min_by(|a, b| {
+                    (a.timestamp - sc.suggested_ts)
+                        .abs()
+                        .total_cmp(&(b.timestamp - sc.suggested_ts).abs())
+                })
+                .map(|s| s.visual.hist_vec.as_slice())
+                .unwrap_or(&[])
+        })
+        .collect();
+
+    for j in 2..scenes.len() {
+        // Coding/terminal edits (`LocalEdit`) modify text on top of the same theme; never collapse them.
+        if scenes[j].change_pattern == ChangePattern::LocalEdit {
+            continue;
+        }
+        let grid_j = scenes[j].visual.as_ref().map(|v| v.grid.as_str());
+        for i in 0..(j - 1) {
+            if scenes[i]
+                .visual
+                .as_ref()
+                .is_some_and(|v| v.repeat_of.is_some())
+            {
+                continue;
+            }
+            let grid_i = scenes[i].visual.as_ref().map(|v| v.grid.as_str());
+            if grid_i != grid_j {
+                continue;
+            }
+            let sim = 1.0 - hist_l1_slice(scene_hists[i], scene_hists[j]);
+            if sim >= 0.96 {
+                let first_id = scenes[i].id;
+                if let Some(v) = &mut scenes[j].visual {
+                    v.repeat_of = Some(first_id);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -628,6 +735,10 @@ fn coalesce_short_scenes(
                 prev.suggested_ts = sc.suggested_ts;
                 prev.change_pattern = sc.change_pattern;
                 prev.changed_roi = sc.changed_roi;
+                prev.visual = sc.visual;
+            }
+            if sc.end_suggested_ts.is_some() {
+                prev.end_suggested_ts = sc.end_suggested_ts;
             }
             prev.end = sc.end;
             prev.audio_peak_db = audio_peak_in_span(&audio.windows, prev.start, prev.end);
@@ -707,6 +818,8 @@ fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<Timeli
                 change_pattern: best_scene.change_pattern,
                 changed_roi: union_roi,
                 suggested_ts: best_scene.suggested_ts,
+                end_suggested_ts: None,
+                visual: best_scene.visual.clone(),
                 audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
                 audio_tag: classify_audio_span(&audio.windows, start, end),
                 transcript: transcript_preview,

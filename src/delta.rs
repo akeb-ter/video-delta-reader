@@ -25,6 +25,15 @@ impl ChangePattern {
     }
 }
 
+/// Compact pure-visual frame summary computed in-memory during delta analysis.
+#[derive(Clone, Debug, Default)]
+pub struct FrameVisualDigest {
+    pub brightness_style: String,
+    pub colors: Vec<String>,
+    pub grid: String,
+    pub hist_vec: Vec<f64>,
+}
+
 /// Per-sampled-frame delta telemetry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameDeltaSample {
@@ -36,6 +45,8 @@ pub struct FrameDeltaSample {
     pub pattern: ChangePattern,
     pub changed_roi: Option<[f64; 4]>,
     pub is_scene_cut: bool,
+    #[serde(skip)]
+    pub visual: FrameVisualDigest,
 }
 
 /// Aggregate delta pass output.
@@ -53,9 +64,12 @@ pub struct DeltaAnalyzer {
     sample_fps: f64,
     frame_idx: usize,
     prev_raw: Vec<u8>,
+    prev_rgb: Vec<u8>,
     prev_proc: Vec<u8>,
     curr_proc: Vec<u8>,
+    curr_edges: Vec<u8>,
     prev_hist: [f64; 64],
+    prev_rgb_hist: Vec<f64>,
     samples: Vec<FrameDeltaSample>,
 }
 
@@ -68,27 +82,59 @@ impl DeltaAnalyzer {
             sample_fps,
             frame_idx: 0,
             prev_raw: Vec::new(),
+            prev_rgb: Vec::new(),
             prev_proc: Vec::new(),
             curr_proc: Vec::new(),
+            curr_edges: Vec::new(),
             prev_hist: [0.0; 64],
+            prev_rgb_hist: Vec::new(),
             samples: Vec::new(),
         }
     }
 
     /// Processes the next `width * height` grayscale frame.
     pub fn push_frame(&mut self, raw_gray: &[u8]) {
+        self.push_internal(raw_gray, None);
+    }
+
+    /// Processes the next `width * height * 3` `rgb24` frame (enables chroma delta + color swatches).
+    pub fn push_rgb_frame(&mut self, rgb24: &[u8]) {
+        let pixels = (self.profile.analysis_width * self.profile.analysis_height) as usize;
+        debug_assert_eq!(rgb24.len(), pixels * 3);
+        let mut gray = Vec::with_capacity(pixels);
+        for px in rgb24.chunks_exact(3) {
+            let y = (54 * u32::from(px[0]) + 183 * u32::from(px[1]) + 19 * u32::from(px[2])) >> 8;
+            gray.push(y.min(255) as u8);
+        }
+        self.push_internal(&gray, Some(rgb24));
+    }
+
+    fn push_internal(&mut self, raw_gray: &[u8], raw_rgb: Option<&[u8]>) {
         let w = self.profile.analysis_width as usize;
         let h = self.profile.analysis_height as usize;
         debug_assert_eq!(raw_gray.len(), w * h);
 
         let ts = round4(self.frame_idx as f64 / self.sample_fps.max(0.01));
+        self.curr_edges.resize(w * h, 0);
+        compute_sobel_edges(raw_gray, w, h, &mut self.curr_edges);
         self.curr_proc.resize(w * h, 0);
         match self.detail {
             DetailMode::Standard => self.curr_proc.copy_from_slice(raw_gray),
-            DetailMode::Edge => compute_sobel_edges(raw_gray, w, h, &mut self.curr_proc),
+            DetailMode::Edge => self.curr_proc.copy_from_slice(&self.curr_edges),
         }
 
         let curr_hist = compute_hist64(raw_gray);
+        let curr_rgb_hist = raw_rgb
+            .map(compute_rgb_hist27)
+            .unwrap_or_else(|| curr_hist.to_vec());
+        let visual = build_frame_visual_digest(
+            raw_gray,
+            raw_rgb,
+            &self.curr_edges,
+            w,
+            h,
+            curr_rgb_hist.clone(),
+        );
 
         if self.frame_idx == 0 {
             self.samples.push(FrameDeltaSample {
@@ -100,27 +146,53 @@ impl DeltaAnalyzer {
                 pattern: ChangePattern::Static,
                 changed_roi: None,
                 is_scene_cut: false,
+                visual,
             });
             self.prev_raw.resize(raw_gray.len(), 0);
             self.prev_raw.copy_from_slice(raw_gray);
+            if let Some(rgb) = raw_rgb {
+                self.prev_rgb.resize(rgb.len(), 0);
+                self.prev_rgb.copy_from_slice(rgb);
+            }
             self.prev_proc.resize(self.curr_proc.len(), 0);
             self.prev_proc.copy_from_slice(&self.curr_proc);
             self.prev_hist = curr_hist;
+            self.prev_rgb_hist = curr_rgb_hist;
             self.frame_idx += 1;
             return;
         }
 
-        let hist_distance = hist_l1_distance(&self.prev_hist, &curr_hist);
-        let tile_stats = analyze_tiles(
-            &self.prev_proc,
-            &self.curr_proc,
-            w,
-            h,
-            self.profile.grid_cols as usize,
-            self.profile.grid_rows as usize,
-            self.profile.pixel_diff_threshold,
-            self.profile.tile_active_ratio,
-        );
+        let luma_d = hist_l1_distance(&self.prev_hist, &curr_hist);
+        let chroma_d = hist_l1_slice(&self.prev_rgb_hist, &curr_rgb_hist);
+        let hist_distance = luma_d.max(chroma_d * 0.9);
+
+        let use_rgb_tiles =
+            self.detail == DetailMode::Standard && raw_rgb.is_some() && !self.prev_rgb.is_empty();
+        let tile_stats = if use_rgb_tiles {
+            analyze_tiles_channels(
+                &self.prev_rgb,
+                raw_rgb.unwrap_or(&[]),
+                3,
+                w,
+                h,
+                self.profile.grid_cols as usize,
+                self.profile.grid_rows as usize,
+                self.profile.pixel_diff_threshold,
+                self.profile.tile_active_ratio,
+            )
+        } else {
+            analyze_tiles_channels(
+                &self.prev_proc,
+                &self.curr_proc,
+                1,
+                w,
+                h,
+                self.profile.grid_cols as usize,
+                self.profile.grid_rows as usize,
+                self.profile.pixel_diff_threshold,
+                self.profile.tile_active_ratio,
+            )
+        };
 
         let is_scene_cut = hist_distance >= self.profile.scene_cut_hist_threshold;
         let pattern = if is_scene_cut {
@@ -157,11 +229,17 @@ impl DeltaAnalyzer {
             pattern,
             changed_roi,
             is_scene_cut,
+            visual,
         });
 
         self.prev_raw.copy_from_slice(raw_gray);
+        if let Some(rgb) = raw_rgb {
+            self.prev_rgb.resize(rgb.len(), 0);
+            self.prev_rgb.copy_from_slice(rgb);
+        }
         self.prev_proc.copy_from_slice(&self.curr_proc);
         self.prev_hist = curr_hist;
+        self.prev_rgb_hist = curr_rgb_hist;
         self.frame_idx += 1;
     }
 
@@ -185,9 +263,10 @@ struct TileStats {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn analyze_tiles(
+fn analyze_tiles_channels(
     prev: &[u8],
     curr: &[u8],
+    channels: usize,
     w: usize,
     h: usize,
     cols: usize,
@@ -218,8 +297,16 @@ fn analyze_tiles(
             for y in y0..y1 {
                 let row_off = y * w;
                 for x in x0..x1 {
-                    let idx = row_off + x;
-                    let d = prev[idx].abs_diff(curr[idx]);
+                    let px_idx = row_off + x;
+                    let d = if channels == 3 {
+                        let base = px_idx * 3;
+                        prev[base]
+                            .abs_diff(curr[base])
+                            .max(prev[base + 1].abs_diff(curr[base + 1]))
+                            .max(prev[base + 2].abs_diff(curr[base + 2]))
+                    } else {
+                        prev[px_idx].abs_diff(curr[px_idx])
+                    };
                     tile_diff_sum += u64::from(d);
                     if d >= pixel_diff_threshold {
                         tile_changed += 1;
@@ -374,6 +461,169 @@ fn compute_hist64(gray: &[u8]) -> [f64; 64] {
 fn hist_l1_distance(a: &[f64; 64], b: &[f64; 64]) -> f64 {
     let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
     (0.5 * sum).clamp(0.0, 1.0)
+}
+
+/// Computes normalized L1 distance (`0.0..=1.0`) between two histogram slices.
+pub fn hist_l1_slice(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 1.0;
+    }
+    let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
+    (0.5 * sum).clamp(0.0, 1.0)
+}
+
+fn compute_rgb_hist27(rgb: &[u8]) -> Vec<f64> {
+    let mut counts = [0u32; 27];
+    let n = rgb.len() / 3;
+    for px in rgb.chunks_exact(3) {
+        let rb = (px[0] as usize * 3 / 256).min(2);
+        let gb = (px[1] as usize * 3 / 256).min(2);
+        let bb = (px[2] as usize * 3 / 256).min(2);
+        counts[rb * 9 + gb * 3 + bb] += 1;
+    }
+    let inv = 1.0 / (n.max(1) as f64);
+    counts.iter().map(|&c| f64::from(c) * inv).collect()
+}
+
+fn build_frame_visual_digest(
+    gray: &[u8],
+    rgb: Option<&[u8]>,
+    edges: &[u8],
+    w: usize,
+    h: usize,
+    hist_vec: Vec<f64>,
+) -> FrameVisualDigest {
+    let n = gray.len().max(1);
+    let mean_luma = gray.iter().map(|&p| u64::from(p)).sum::<u64>() as f64 / n as f64;
+    let brightness = if mean_luma < 75.0 {
+        "dark"
+    } else if mean_luma <= 165.0 {
+        "mid"
+    } else {
+        "bright"
+    };
+
+    let sharp_edges = edges.iter().filter(|&&e| e >= 36).count();
+    let edge_density = sharp_edges as f64 / n as f64;
+    let style = if edge_density <= 0.07 {
+        "flat_ui"
+    } else if edge_density >= 0.16 {
+        "textured"
+    } else {
+        "mixed"
+    };
+
+    let grid = spatial_grid_3x3(gray, w, h);
+    let colors = rgb.map(top_color_swatches).unwrap_or_default();
+
+    FrameVisualDigest {
+        brightness_style: format!("{brightness}/{style}"),
+        colors,
+        grid,
+        hist_vec,
+    }
+}
+
+fn spatial_grid_3x3(gray: &[u8], w: usize, h: usize) -> String {
+    if w == 0 || h == 0 || gray.is_empty() {
+        return "   /   /   ".to_string();
+    }
+    let mut rows_out = Vec::with_capacity(3);
+    for gy in 0..3 {
+        let y0 = gy * h / 3;
+        let y1 = ((gy + 1) * h / 3).max(y0 + 1);
+        let mut row_chars = String::with_capacity(3);
+        for gx in 0..3 {
+            let x0 = gx * w / 3;
+            let x1 = ((gx + 1) * w / 3).max(x0 + 1);
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            for y in y0..y1 {
+                let off = y * w;
+                for x in x0..x1 {
+                    sum += u64::from(gray[off + x]);
+                    cnt += 1;
+                }
+            }
+            let avg = (sum / cnt.max(1)) as u8;
+            let ch = match avg / 32 {
+                0 => ' ',
+                1 => '.',
+                2 => ':',
+                3 => '-',
+                4 => '+',
+                5 => '*',
+                6 => '#',
+                _ => '@',
+            };
+            row_chars.push(ch);
+        }
+        rows_out.push(row_chars);
+    }
+    rows_out.join("/")
+}
+
+fn top_color_swatches(rgb: &[u8]) -> Vec<String> {
+    let mut buckets: [(&'static str, u32); 11] = [
+        ("charcoal", 0),
+        ("slate", 0),
+        ("silver", 0),
+        ("white", 0),
+        ("red", 0),
+        ("amber", 0),
+        ("yellow", 0),
+        ("green", 0),
+        ("teal", 0),
+        ("blue", 0),
+        ("purple", 0),
+    ];
+    let total = (rgb.len() / 3).max(1);
+    for px in rgb.chunks_exact(3) {
+        let (r, g, b) = (px[0], px[1], px[2]);
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let diff = max_c - min_c;
+        let idx = if diff < 26 {
+            if max_c < 60 {
+                0
+            } else if max_c < 130 {
+                1
+            } else if max_c < 205 {
+                2
+            } else {
+                3
+            }
+        } else if max_c == r && g >= b {
+            if g.saturating_sub(b) < diff / 3 {
+                4
+            } else if max_c - g < diff / 3 {
+                6
+            } else {
+                5
+            }
+        } else if max_c == g && b < max_c {
+            if b.saturating_sub(r) > diff / 2 { 8 } else { 7 }
+        } else if max_c == b {
+            if r > g + diff / 2 {
+                10
+            } else if g > r + diff / 2 {
+                8
+            } else {
+                9
+            }
+        } else {
+            10
+        };
+        buckets[idx].1 += 1;
+    }
+
+    buckets.sort_by_key(|a| std::cmp::Reverse(a.1));
+    buckets
+        .iter()
+        .filter(|(_, c)| (*c as f64 / total as f64) >= 0.12)
+        .take(2)
+        .map(|(name, _)| (*name).to_string())
+        .collect()
 }
 
 /// Computes a 3x3 Sobel gradient magnitude buffer for `--detail edge`.
@@ -603,6 +853,7 @@ mod tests {
                 pattern: ChangePattern::FullCut,
                 changed_roi: Some([0.0, 0.0, 1.0, 1.0]),
                 is_scene_cut: true,
+                visual: FrameVisualDigest::default(),
             },
             FrameDeltaSample {
                 timestamp: 0.5,
@@ -613,6 +864,7 @@ mod tests {
                 pattern: ChangePattern::LocalEdit,
                 changed_roi: None,
                 is_scene_cut: false,
+                visual: FrameVisualDigest::default(),
             },
             FrameDeltaSample {
                 timestamp: 1.0,
@@ -623,9 +875,37 @@ mod tests {
                 pattern: ChangePattern::Static,
                 changed_roi: None,
                 is_scene_cut: false,
+                visual: FrameVisualDigest::default(),
             },
         ];
         assert_eq!(pick_settled_timestamp(&samples, 0, 2, 0.025), 1.0);
+    }
+
+    #[test]
+    fn equiluminant_rgb_color_shift_detected_and_visual_digest_built() {
+        let w = 320usize;
+        let h = 180usize;
+        let mut frame_red = vec![30u8; w * h * 3];
+        let mut frame_green = vec![30u8; w * h * 3];
+        for y in 40..100 {
+            for x in 100..220 {
+                let i = (y * w + x) * 3;
+                frame_red[i] = 200;
+                frame_red[i + 1] = 40;
+                frame_red[i + 2] = 40;
+                frame_green[i] = 25;
+                frame_green[i + 1] = 128;
+                frame_green[i + 2] = 25;
+            }
+        }
+        let mut analyzer = DeltaAnalyzer::new(DeltaProfile::default(), DetailMode::Standard, 2.0);
+        analyzer.push_rgb_frame(&frame_red);
+        analyzer.push_rgb_frame(&frame_green);
+        let out = analyzer.finish();
+        assert_ne!(out.samples[1].pattern, ChangePattern::Static);
+        assert!(out.samples[1].changed_roi.is_some());
+        assert_eq!(out.samples[1].visual.grid.len(), 11);
+        assert!(!out.samples[1].visual.colors.is_empty());
     }
 
     #[test]
