@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VdrError};
 
 /// Current JSON Event Stream schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Default resolution caps for `vdr inspect`.
 pub const DEFAULT_FULL_FRAME_MAX_DIM: u32 = 1280;
@@ -233,6 +233,7 @@ pub struct IndexConfig {
     pub end_sec: Option<f64>,
     pub max_tokens: usize,
     pub no_audio: bool,
+    pub no_subs: bool,
     pub whisper_model: Option<String>,
     pub transcript_file: Option<PathBuf>,
     pub ocr_cmd: Option<String>,
@@ -253,6 +254,7 @@ impl Default for IndexConfig {
             end_sec: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             no_audio: false,
+            no_subs: false,
             whisper_model: None,
             transcript_file: None,
             ocr_cmd: None,
@@ -269,8 +271,11 @@ impl Default for IndexConfig {
 #[derive(Clone, Debug)]
 pub struct InspectConfig {
     pub time_sec: f64,
+    pub times_sec: Vec<f64>,
     pub roi: Option<NormalizedRoi>,
+    pub rois: Vec<NormalizedRoi>,
     pub roi_px: Option<PixelRect>,
+    pub collage: bool,
     pub max_dim: Option<u32>,
     pub out_path: Option<PathBuf>,
     pub format: InspectFormat,

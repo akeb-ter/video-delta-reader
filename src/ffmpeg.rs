@@ -36,6 +36,7 @@ pub struct DoctorReport {
     pub ffprobe_version: Option<String>,
     pub yt_dlp_found: bool,
     pub yt_dlp_version: Option<String>,
+    pub ocr_backend: Option<String>,
     pub whisper_compiled: bool,
     pub cache_dir: String,
 }
@@ -165,6 +166,7 @@ pub fn run_doctor(
         ffprobe_version,
         yt_dlp_found: yt_dlp_version.is_some(),
         yt_dlp_version,
+        ocr_backend: crate::ocr::detect_ocr_backend().map(str::to_string),
         whisper_compiled: cfg!(feature = "whisper"),
         cache_dir: cache_dir.display().to_string(),
     }
@@ -463,14 +465,13 @@ impl Drop for PcmReader {
     }
 }
 
-/// Fast-seeks to `ts_sec`, optionally crops `roi_px`, enforces `max_dim`, and encodes PNG bytes.
-pub fn extract_single_frame_png(
+/// Decodes a single frame at `ts_sec` and optionally crops `roi_px`.
+pub fn decode_single_frame_image(
     tools: &ToolPaths,
     input: &Path,
     ts_sec: f64,
     roi_px: Option<PixelRect>,
-    max_dim: u32,
-) -> Result<EncodedPng> {
+) -> Result<DynamicImage> {
     let raw_png = run_single_frame_ffmpeg(tools, input, ts_sec, true)?;
     let raw_png = if raw_png.is_empty() && ts_sec > 0.05 {
         // Near exact EOF, fast-seek before -i can overshoot; fallback to a tiny step-back.
@@ -490,7 +491,111 @@ pub fn extract_single_frame_png(
         let clamped = rect.clamp_to(img.width(), img.height())?;
         img = img.crop_imm(clamped.x, clamped.y, clamped.w, clamped.h);
     }
+    Ok(img)
+}
 
+/// Fast-seeks to `ts_sec`, optionally crops `roi_px`, enforces `max_dim`, and encodes PNG bytes.
+pub fn extract_single_frame_png(
+    tools: &ToolPaths,
+    input: &Path,
+    ts_sec: f64,
+    roi_px: Option<PixelRect>,
+    max_dim: u32,
+) -> Result<EncodedPng> {
+    let img = decode_single_frame_image(tools, input, ts_sec, roi_px)?;
+    encode_capped_png(img, max_dim)
+}
+
+/// Packs 1–6 `(timestamp_sec, cropped_image)` tiles into one labeled collage PNG capped at `max_dim`.
+pub fn pack_collage_png(tiles: &[(f64, DynamicImage)], max_dim: u32) -> Result<EncodedPng> {
+    if tiles.is_empty() {
+        return Err(VdrError::InvalidInput(
+            "collage requires at least one frame".into(),
+        ));
+    }
+
+    const GUTTER: u32 = 8;
+    const HEADER_H: u32 = 22;
+    let cols = if tiles.len() <= 2 {
+        tiles.len() as u32
+    } else {
+        2
+    };
+    let rows = (tiles.len() as u32).div_ceil(cols);
+
+    // Uniform target tile width so mixed-aspect ROIs align cleanly in the grid.
+    let cell_w = tiles
+        .iter()
+        .map(|(_, im)| im.width())
+        .max()
+        .unwrap_or(640)
+        .min(780);
+
+    let resized: Vec<(f64, image::RgbaImage)> = tiles
+        .iter()
+        .map(|(ts, im)| {
+            let rgba = if im.width() > cell_w {
+                let new_h = ((im.height() as f64 * cell_w as f64 / im.width() as f64).round()
+                    as u32)
+                    .max(1);
+                image::imageops::resize(im, cell_w, new_h, FilterType::Lanczos3)
+            } else {
+                im.to_rgba8()
+            };
+            (*ts, rgba)
+        })
+        .collect();
+
+    let mut row_heights = vec![0u32; rows as usize];
+    for (idx, (_, tile)) in resized.iter().enumerate() {
+        let r = idx / cols as usize;
+        row_heights[r] = row_heights[r].max(tile.height() + HEADER_H);
+    }
+
+    let canvas_w = cols * cell_w + (cols + 1) * GUTTER;
+    let canvas_h: u32 = row_heights.iter().sum::<u32>() + (rows + 1) * GUTTER;
+    let mut canvas =
+        image::RgbaImage::from_pixel(canvas_w, canvas_h, image::Rgba([18, 20, 26, 255]));
+
+    let mut y_cursor = GUTTER;
+    for (r, &row_h) in row_heights.iter().enumerate() {
+        for c in 0..cols as usize {
+            let idx = r * cols as usize + c;
+            let Some((ts, tile)) = resized.get(idx) else {
+                continue;
+            };
+            let x0 = GUTTER + c as u32 * (cell_w + GUTTER);
+            // Draw header bar and timestamp badge.
+            fill_rect(
+                &mut canvas,
+                x0,
+                y_cursor,
+                cell_w,
+                HEADER_H,
+                [30, 41, 59, 255],
+            );
+            let label = format!("t={ts:.2}s");
+            draw_bitmap_label(
+                &mut canvas,
+                x0 + 6,
+                y_cursor + 4,
+                &label,
+                [248, 250, 252, 255],
+            );
+            image::imageops::overlay(
+                &mut canvas,
+                tile,
+                i64::from(x0),
+                i64::from(y_cursor + HEADER_H),
+            );
+        }
+        y_cursor += row_h + GUTTER;
+    }
+
+    encode_capped_png(DynamicImage::ImageRgba8(canvas), max_dim)
+}
+
+fn encode_capped_png(mut img: DynamicImage, max_dim: u32) -> Result<EncodedPng> {
     if max_dim > 0 {
         let longest = img.width().max(img.height());
         if longest > max_dim {
@@ -517,6 +622,90 @@ pub fn extract_single_frame_png(
         width,
         height,
     })
+}
+
+fn fill_rect(img: &mut image::RgbaImage, x0: u32, y0: u32, w: u32, h: u32, color: [u8; 4]) {
+    let px = image::Rgba(color);
+    let max_x = (x0 + w).min(img.width());
+    let max_y = (y0 + h).min(img.height());
+    for y in y0..max_y {
+        for x in x0..max_x {
+            img.put_pixel(x, y, px);
+        }
+    }
+}
+
+fn draw_bitmap_label(img: &mut image::RgbaImage, x0: u32, y0: u32, text: &str, color: [u8; 4]) {
+    const SCALE: u32 = 2;
+    let px = image::Rgba(color);
+    let mut cursor_x = x0;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..SCALE {
+                        for sx in 0..SCALE {
+                            let gx = cursor_x + rx * SCALE + sx;
+                            let gy = y0 + ry as u32 * SCALE + sy;
+                            if gx < img.width() && gy < img.height() {
+                                img.put_pixel(gx, gy, px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cursor_x += 6 * SCALE;
+    }
+}
+
+const fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        't' => [
+            0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01001, 0b00110,
+        ],
+        's' => [
+            0b00000, 0b00000, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110,
+        ],
+        _ => [0; 7],
+    }
 }
 
 fn run_single_frame_ffmpeg(

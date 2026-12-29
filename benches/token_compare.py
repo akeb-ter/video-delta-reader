@@ -182,6 +182,7 @@ def compute_comparison(
     index_raw: str,
     inspect_frames: int,
     provider: str,
+    collage: bool = False,
 ) -> dict[str, Any]:
     meta = index_data["meta"]
     duration = max(1.0, float(meta["duration_sec"]))
@@ -195,7 +196,7 @@ def compute_comparison(
     sheet_count = max(1, math.ceil(duration / 16.0))
     sheet_tokens = sheet_count * estimate_vision_tokens(min(src_w, 1920), min(src_h, 1080), provider)
 
-    # VDR Stage 1 text + Stage 2 targeted ROI crops
+    # VDR Stage 1 text + Stage 2 targeted ROI crops (individual or single packed collage)
     vdr_text_tokens = math.ceil(len(index_raw) / 4.0)
     roi_dims: list[tuple[int, int]] = []
     for ev in index_data.get("events", []):
@@ -208,10 +209,14 @@ def compute_comparison(
     if not roi_dims:
         roi_dims = [(min(src_w, 1280), min(src_h, 720))]
 
-    vdr_vision_tokens = sum(
-        estimate_vision_tokens(*roi_dims[i % len(roi_dims)], provider)
-        for i in range(inspect_frames)
-    )
+    if collage:
+        # Packed composite collage capped at 1568px long edge (typically ~1568x900 for 2x2 ROIs)
+        vdr_vision_tokens = estimate_vision_tokens(1568, 900, provider)
+    else:
+        vdr_vision_tokens = sum(
+            estimate_vision_tokens(*roi_dims[i % len(roi_dims)], provider)
+            for i in range(inspect_frames)
+        )
     vdr_total = vdr_text_tokens + vdr_vision_tokens
 
     savings_vs_1fps = 100.0 * (1.0 - (vdr_total / max(1, fps1_tokens)))
@@ -240,6 +245,7 @@ def main() -> int:
     parser.add_argument("--vdr-json", help="Precomputed vdr index JSON path (skips running vdr)")
     parser.add_argument("--vdr-bin", default="vdr", help="Path to vdr executable")
     parser.add_argument("--inspect-frames", type=int, default=3, help="Simulated Stage-2 ROI inspect count")
+    parser.add_argument("--collage", action="store_true", help="Model Stage-2 as 1 composite collage image instead of N separate images")
     parser.add_argument("--provider", choices=["anthropic", "openai", "gemini"], default="anthropic")
     parser.add_argument("--model", help="Override LLM model for --run-llm")
     parser.add_argument("--rubric", help="Path to QA rubric JSON file")
@@ -251,12 +257,18 @@ def main() -> int:
         parser.error("pass either --video or --vdr-json")
 
     if args.vdr_json:
-        raw = Path(args.vdr_json).read_text(encoding="utf-8")
+        raw = Path(args.vdr_json).read_text(encoding="utf-8-sig")
         index_data = json.loads(raw)
     else:
         index_data, raw = run_vdr_index(args.vdr_bin, args.video)
 
-    result = compute_comparison(index_data, raw, args.inspect_frames, args.provider)
+    result = compute_comparison(
+        index_data,
+        raw,
+        args.inspect_frames,
+        args.provider,
+        collage=args.collage,
+    )
 
     if args.rubric:
         rubric = json.loads(Path(args.rubric).read_text(encoding="utf-8"))

@@ -67,6 +67,10 @@ struct IndexArgs {
     #[arg(long)]
     no_audio: bool,
 
+    /// Skip automatic subtitle fetching/alignment for remote URLs.
+    #[arg(long)]
+    no_subs: bool,
+
     /// Optional Whisper GGML model (tiny.en, tiny, base.en, base; requires --features whisper).
     #[arg(long)]
     whisper_model: Option<String>,
@@ -75,9 +79,9 @@ struct IndexArgs {
     #[arg(long)]
     transcript_file: Option<PathBuf>,
 
-    /// Optional external OCR CLI binary invoked on settled keyframes (`<cmd> <png>`).
-    #[arg(long)]
-    ocr_cmd: Option<String>,
+    /// Optional OCR mode (`auto` for tesseract/OS OCR, or custom `<cmd> <png>` binary).
+    #[arg(long, alias = "ocr-cmd")]
+    ocr: Option<String>,
 
     /// Bypass cache read/write for this run.
     #[arg(long)]
@@ -105,17 +109,29 @@ struct InspectArgs {
     /// Local video file path or http(s):// URL.
     input: String,
 
-    /// Timestamp in seconds to extract.
-    #[arg(long)]
-    time: f64,
+    /// Single timestamp in seconds to extract.
+    #[arg(long, required_unless_present = "times")]
+    time: Option<f64>,
+
+    /// Comma-separated timestamps (e.g. `12.5,45.0,88.5`) to pack into one collage image.
+    #[arg(long, value_delimiter = ',')]
+    times: Vec<f64>,
 
     /// Normalized ROI crop `x,y,w,h` in 0.0..1.0 (matches `changed_roi` directly).
     #[arg(long, conflicts_with = "roi_px")]
     roi: Option<String>,
 
+    /// Semicolon-separated normalized ROIs matching `--times` (`x,y,w,h;x,y,w,h`).
+    #[arg(long, value_delimiter = ';', conflicts_with = "roi_px")]
+    rois: Vec<String>,
+
     /// Raw pixel ROI crop `x,y,w,h`.
     #[arg(long, conflicts_with = "roi")]
     roi_px: Option<String>,
+
+    /// Pack extracted tiles into one labeled composite collage PNG.
+    #[arg(long)]
+    collage: bool,
 
     /// Max long-edge dimension in pixels (defaults: 1280 full, 1568 ROI; 0 disables scaling).
     #[arg(long)]
@@ -200,9 +216,10 @@ fn run() -> Result<()> {
                 end_sec: args.end,
                 max_tokens: args.max_tokens,
                 no_audio: args.no_audio,
+                no_subs: args.no_subs,
                 whisper_model: args.whisper_model,
                 transcript_file: args.transcript_file,
-                ocr_cmd: args.ocr_cmd,
+                ocr_cmd: args.ocr,
                 no_cache: args.no_cache,
                 cache_dir: args.cache_dir,
                 ffmpeg_path: args.ffmpeg_path,
@@ -219,11 +236,22 @@ fn run() -> Result<()> {
         }
         Commands::Inspect(args) => {
             let roi = args.roi.as_deref().map(NormalizedRoi::parse).transpose()?;
+            let rois = args
+                .rois
+                .iter()
+                .map(|r| NormalizedRoi::parse(r))
+                .collect::<Result<Vec<_>>>()?;
             let roi_px = args.roi_px.as_deref().map(PixelRect::parse).transpose()?;
+            let time_sec = args
+                .time
+                .unwrap_or_else(|| args.times.first().copied().unwrap_or(0.0));
             let cfg = InspectConfig {
-                time_sec: args.time,
+                time_sec,
+                times_sec: args.times,
                 roi,
+                rois,
                 roi_px,
+                collage: args.collage,
                 max_dim: args.max_dim,
                 out_path: args.out,
                 format: args.format,

@@ -30,7 +30,8 @@ vdr index "<video_path_or_url>"
 ```
 
 - For subtle IDE syntax/terminal edits, add `--detail edge`.
-- If an `.srt` or `.vtt` file exists alongside the video, pass `--transcript-file "<subs.vtt>"`.
+- For silent coding videos or muted screen recordings, add `--ocr auto` to populate `ocr_snippet` using local Tesseract / Windows OCR / macOS Vision when available.
+- For `http(s)://` URLs (like YouTube), `vdr index` automatically fetches and deduplicates English subtitles when available (disable with `--no-subs`), or pass `--transcript-file "<subs.vtt>"` manually.
 - If the video is long (1–3 hours) and `meta.auto_downgraded` is `true`, read the `chapters` overview first, then drill into the relevant time window:
 
 ```bash
@@ -53,10 +54,15 @@ Use the JSON fields to decide **which exact second** and **which screen region**
 Inspect only the timestamps that require visual verification (reading code, compiler errors, UI labels):
 
 ```bash
+# Prefer multi-frame collage inspect to read 2–4 settled ROI crops in ONE vision call:
+vdr inspect "<video>" --times 18.5,42.5,89.0 --rois "0,0.22,0.94,0.33;0.56,0.11,0.38,0.78;0,0.5,1,0.5" --collage --format json
+
+# Or inspect one settled ROI crop:
 vdr inspect "<video>" --time <suggested_ts> --roi <x,y,w,h> --format json
 ```
 
-- **Always pass `--roi <changed_roi>` when inspecting small text or terminal output.** `vdr inspect` downscales full frames to 720p (`1280`px) to save tokens, whereas `--roi` preserves native source resolution (up to `1568`px) so small fonts remain razor-sharp.
+- **Prefer `--collage` with `--times` and `--rois` when checking multiple moments** — it packs up to 6 labeled native-resolution crops (`t=...s`) into one composite image capped at `1568`px long edge.
+- **Always pass `--roi` / `--rois` when inspecting small text or terminal output.** Full frames are capped at `1280`px to save tokens, whereas ROI crops preserve source detail.
 - Read the resulting PNG at `output_path` using your image/file reader tool.
 - Stay within **3–5 `vdr inspect` calls per user question** unless the user explicitly asks for exhaustive frame-by-frame analysis.
 
@@ -68,8 +74,11 @@ vdr inspect "<video>" --time <suggested_ts> --roi <x,y,w,h> --format json
 # Default scene-level index (cached in OS cache dir; follow-up queries take <10ms)
 vdr index demo.mp4
 
-# High-sensitivity edge mode for faint UI/code diffs
-vdr index demo.mp4 --detail edge --sample-fps 3
+# High-sensitivity edge mode + built-in OS OCR for silent coding demos
+vdr index demo.mp4 --detail edge --ocr auto
+
+# Pack 3 ROI crops into a single labeled collage image
+vdr inspect demo.mp4 --times 12.5,42.5,89.0 --rois "0,0.2,1,0.4;0.5,0.5,0.5,0.5;0,0,1,1" --collage
 
 # Extract crisp ROI crop using changed_roi from index output
 vdr inspect demo.mp4 --time 42.5 --roi 0.5,0.6667,0.5,0.3333

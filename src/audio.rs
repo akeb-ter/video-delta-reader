@@ -46,11 +46,20 @@ pub fn analyze_audio(
     has_audio: bool,
     cfg: &IndexConfig,
     cache_dir: &Path,
+    auto_sub_path: Option<&Path>,
 ) -> Result<AudioAnalysis> {
     let mut file_segments: Option<(String, Vec<TranscriptSegment>)> = None;
     if let Some(tpath) = &cfg.transcript_file {
         let raw = std::fs::read_to_string(tpath)?;
         file_segments = Some(("transcript_file".into(), parse_srt_or_vtt(&raw)));
+    } else if !cfg.no_subs
+        && let Some(sub_path) = auto_sub_path
+        && let Ok(raw) = std::fs::read_to_string(sub_path)
+    {
+        let segs = parse_srt_or_vtt(&raw);
+        if !segs.is_empty() {
+            file_segments = Some(("auto_subs".into(), segs));
+        }
     }
 
     if cfg.no_audio || !has_audio {
@@ -242,7 +251,66 @@ pub fn parse_srt_or_vtt(raw: &str) -> Vec<TranscriptSegment> {
             });
         }
     }
-    segments
+    dedup_rolling_segments(segments)
+}
+
+/// Removes overlapping rolling-line duplicates common in YouTube auto-`.vtt` captions.
+pub fn dedup_rolling_segments(segments: Vec<TranscriptSegment>) -> Vec<TranscriptSegment> {
+    let mut out: Vec<TranscriptSegment> = Vec::with_capacity(segments.len());
+    let mut tail_words: Vec<String> = Vec::new();
+
+    for seg in segments {
+        let words: Vec<&str> = seg.text.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let duration = seg.end - seg.start;
+        // Skip instantaneous VTT flush cues (e.g. 10ms snapshots) that echo prior text.
+        if duration < 0.05
+            && words.len() <= tail_words.len()
+            && tail_words[tail_words.len() - words.len()..]
+                .iter()
+                .zip(words.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
+
+        let max_k = tail_words.len().min(words.len());
+        let mut overlap = 0usize;
+        for k in (1..=max_k).rev() {
+            if tail_words[tail_words.len() - k..]
+                .iter()
+                .zip(words[..k].iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                overlap = k;
+                break;
+            }
+        }
+
+        let novel = &words[overlap..];
+        if novel.is_empty() {
+            continue;
+        }
+
+        let joined = novel.join(" ");
+        for w in novel {
+            tail_words.push((*w).to_string());
+        }
+        if tail_words.len() > 64 {
+            let excess = tail_words.len() - 64;
+            tail_words.drain(..excess);
+        }
+
+        out.push(TranscriptSegment {
+            start: seg.start,
+            end: seg.end,
+            text: joined,
+        });
+    }
+
+    out
 }
 
 fn parse_timestamp_range(line: &str) -> Option<(f64, f64)> {
@@ -283,12 +351,34 @@ fn strip_simple_tags(input: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let stripped: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    stripped
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedups_youtube_rolling_vtt_cues() {
+        let vtt = "WEBVTT\n\n\
+            00:00.000 --> 00:02.000\nrust a memory safe compiled programming\n\n\
+            00:02.000 --> 00:02.010\nrust a memory safe compiled programming\n\n\
+            00:02.010 --> 00:04.500\nrust a memory safe compiled programming language that delivers\n";
+        let segs = parse_srt_or_vtt(vtt);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "rust a memory safe compiled programming");
+        assert_eq!(segs[1].text, "language that delivers");
+    }
 
     #[test]
     fn rms_and_silence_detection() {

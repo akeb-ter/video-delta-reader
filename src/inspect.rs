@@ -9,8 +9,18 @@ use crate::config::{
     DEFAULT_FULL_FRAME_MAX_DIM, DEFAULT_ROI_MAX_DIM, InspectConfig, InspectFormat, PixelRect,
 };
 use crate::error::{Result, VdrError};
-use crate::ffmpeg::{ToolPaths, extract_single_frame_png, probe_video};
-use crate::source::resolve_source;
+use crate::ffmpeg::{
+    ToolPaths, decode_single_frame_image, extract_single_frame_png, pack_collage_png, probe_video,
+};
+use crate::source::resolve_source_with_options;
+
+/// Metadata for a single tile inside a `--collage` inspect image.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CollageItemMeta {
+    pub timestamp_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roi_px: Option<PixelRect>,
+}
 
 /// Structured output returned by `vdr inspect`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,6 +32,8 @@ pub struct InspectOutput {
     pub frame_height: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roi_px: Option<PixelRect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collage_items: Option<Vec<CollageItemMeta>>,
     pub max_dim_applied: u32,
     pub output_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,39 +44,88 @@ pub struct InspectOutput {
     pub budget_warning: Option<String>,
 }
 
-/// Extracts a high-res or ROI-cropped PNG frame at `cfg.time_sec` with resolution & budget guardrails.
+/// Extracts a high-res frame, ROI crop, or multi-timestamp ROI collage with guardrails.
 pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> {
-    if !cfg.time_sec.is_finite() || cfg.time_sec < 0.0 {
+    let times: Vec<f64> = if cfg.times_sec.is_empty() {
+        vec![cfg.time_sec]
+    } else {
+        cfg.times_sec.clone()
+    };
+    if times.len() > 6 {
         return Err(VdrError::InvalidInput(format!(
-            "--time must be a non-negative finite number, got {}",
-            cfg.time_sec
+            "collage inspect supports at most 6 timestamps per call, got {}",
+            times.len()
         )));
+    }
+    for &t in &times {
+        if !t.is_finite() || t < 0.0 {
+            return Err(VdrError::InvalidInput(format!(
+                "--time / --times must be non-negative finite numbers, got {t}"
+            )));
+        }
     }
 
     let cache_dir = resolve_cache_dir(cfg.cache_dir.as_deref())?;
-    let source = resolve_source(input, &cache_dir)?;
+    let source = resolve_source_with_options(input, &cache_dir, false)?;
     let tools = ToolPaths::discover(cfg.ffmpeg_path.as_deref(), cfg.ffprobe_path.as_deref())?;
     let meta = probe_video(&tools, &source.local_path)?;
 
-    if meta.duration_sec > 0.0 && cfg.time_sec > meta.duration_sec + 0.5 {
-        return Err(VdrError::InvalidInput(format!(
-            "requested timestamp {:.3}s exceeds video duration {:.3}s",
-            cfg.time_sec, meta.duration_sec
-        )));
+    for &t in &times {
+        if meta.duration_sec > 0.0 && t > meta.duration_sec + 0.5 {
+            return Err(VdrError::InvalidInput(format!(
+                "requested timestamp {t:.3}s exceeds video duration {:.3}s",
+                meta.duration_sec
+            )));
+        }
     }
 
-    let roi_px = resolve_effective_roi(cfg, meta.width, meta.height)?;
-    let has_roi = roi_px.is_some();
-    let max_dim = cfg.max_dim.unwrap_or(if has_roi {
-        DEFAULT_ROI_MAX_DIM
-    } else {
-        DEFAULT_FULL_FRAME_MAX_DIM
-    });
-
-    let encoded =
-        extract_single_frame_png(&tools, &source.local_path, cfg.time_sec, roi_px, max_dim)?;
-
+    let is_collage = cfg.collage || times.len() > 1;
     let file_fp = fast_file_fingerprint(&source.local_path)?;
+
+    let (encoded, primary_roi_px, collage_items, default_name, max_dim, primary_ts) = if is_collage
+    {
+        let mut tiles = Vec::with_capacity(times.len());
+        let mut items_meta = Vec::with_capacity(times.len());
+        let mut any_roi = false;
+        for (idx, &ts) in times.iter().enumerate() {
+            let item_roi = if let Some(norm) = cfg.rois.get(idx).copied().or(cfg.roi) {
+                any_roi = true;
+                Some(norm.to_pixel_rect(meta.width, meta.height)?)
+            } else if let Some(px) = cfg.roi_px {
+                any_roi = true;
+                Some(px.clamp_to(meta.width, meta.height)?)
+            } else {
+                None
+            };
+            let img = decode_single_frame_image(&tools, &source.local_path, ts, item_roi)?;
+            tiles.push((ts, img));
+            items_meta.push(CollageItemMeta {
+                timestamp_sec: ts,
+                roi_px: item_roi,
+            });
+        }
+        let default_cap = if any_roi || times.len() > 1 {
+            DEFAULT_ROI_MAX_DIM
+        } else {
+            DEFAULT_FULL_FRAME_MAX_DIM
+        };
+        let cap = cfg.max_dim.unwrap_or(default_cap);
+        let png = pack_collage_png(&tiles, cap)?;
+        let out_fallback = default_collage_path(&cache_dir, &source.source_id, &times)?;
+        (png, None, Some(items_meta), out_fallback, cap, times[0])
+    } else {
+        let ts = times[0];
+        let roi_px = resolve_effective_roi(cfg, meta.width, meta.height)?;
+        let max_dim = cfg.max_dim.unwrap_or(if roi_px.is_some() {
+            DEFAULT_ROI_MAX_DIM
+        } else {
+            DEFAULT_FULL_FRAME_MAX_DIM
+        });
+        let png = extract_single_frame_png(&tools, &source.local_path, ts, roi_px, max_dim)?;
+        let out_fallback = default_frame_path(&cache_dir, &source.source_id, ts, roi_px)?;
+        (png, roi_px, None, out_fallback, max_dim, ts)
+    };
+
     let out_path = match &cfg.out_path {
         Some(p) => {
             if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -72,7 +133,7 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
             }
             p.clone()
         }
-        None => default_frame_path(&cache_dir, &source.source_id, cfg.time_sec, roi_px)?,
+        None => default_name,
     };
     std::fs::write(&out_path, &encoded.bytes)?;
 
@@ -96,11 +157,12 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
 
     Ok(InspectOutput {
         source: source.display_name,
-        timestamp_sec: cfg.time_sec,
+        timestamp_sec: primary_ts,
         source_resolution: format!("{}x{}", meta.width, meta.height),
         frame_width: encoded.width,
         frame_height: encoded.height,
-        roi_px,
+        roi_px: primary_roi_px,
+        collage_items,
         max_dim_applied: max_dim,
         output_path: out_path.display().to_string(),
         base64_png,
@@ -142,6 +204,22 @@ fn default_frame_path(
     Ok(dir.join(format!("{prefix}_{ts_ms}ms_{roi_tag}.png")))
 }
 
+fn default_collage_path(
+    cache_dir: &std::path::Path,
+    source_id: &str,
+    times: &[f64],
+) -> Result<PathBuf> {
+    let dir = cache_dir.join("frames");
+    std::fs::create_dir_all(&dir)?;
+    let prefix: String = source_id.chars().take(12).collect();
+    let tag: String = times
+        .iter()
+        .map(|t| format!("{}ms", (t * 1000.0).round() as u64))
+        .collect::<Vec<_>>()
+        .join("_");
+    Ok(dir.join(format!("{prefix}_collage_{tag}.png")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,13 +229,16 @@ mod tests {
     fn resolves_normalized_and_pixel_rois() {
         let cfg_norm = InspectConfig {
             time_sec: 1.0,
+            times_sec: Vec::new(),
             roi: Some(NormalizedRoi {
                 x: 0.5,
                 y: 0.0,
                 w: 0.5,
                 h: 0.5,
             }),
+            rois: Vec::new(),
             roi_px: None,
+            collage: false,
             max_dim: None,
             out_path: None,
             format: InspectFormat::Json,

@@ -24,7 +24,7 @@ use crate::delta::DeltaAnalyzer;
 use crate::error::{Result, VdrError};
 use crate::ffmpeg::{DoctorReport, GrayFrameReader, ToolPaths, probe_video, run_doctor};
 use crate::inspect::InspectOutput;
-use crate::source::resolve_source;
+use crate::source::resolve_source_with_options;
 use crate::timeline::{CachedIndex, VideoIndexResponse, build_cached_index, project_index};
 
 /// Runs or retrieves the cached pre-pass timeline index for a local file or `http(s)://` URL.
@@ -44,7 +44,8 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
     }
 
     let cache_dir = resolve_cache_dir(cfg.cache_dir.as_deref())?;
-    let source = resolve_source(input, &cache_dir)?;
+    let want_subs = !cfg.no_subs && cfg.transcript_file.is_none() && !cfg.no_audio;
+    let source = resolve_source_with_options(input, &cache_dir, want_subs)?;
     let file_fp = fast_file_fingerprint(&source.local_path)?;
     let cache_key = compute_index_cache_key(&file_fp, cfg)?;
 
@@ -71,7 +72,14 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
     }
     let delta = analyzer.finish();
 
-    let audio = analyze_audio(&tools, &source.local_path, meta.has_audio, cfg, &cache_dir)?;
+    let audio = analyze_audio(
+        &tools,
+        &source.local_path,
+        meta.has_audio,
+        cfg,
+        &cache_dir,
+        source.subtitle_path.as_deref(),
+    )?;
     let cached = build_cached_index(
         &source.display_name,
         &meta,

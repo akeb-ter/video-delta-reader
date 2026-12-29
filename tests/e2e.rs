@@ -111,8 +111,11 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
         video_str,
         &InspectConfig {
             time_sec: 5.0,
+            times_sec: Vec::new(),
             roi: None,
+            rois: Vec::new(),
             roi_px: None,
+            collage: false,
             max_dim: None,
             out_path: Some(full_png.clone()),
             format: InspectFormat::Json,
@@ -133,13 +136,16 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
         video_str,
         &InspectConfig {
             time_sec: 5.0,
+            times_sec: Vec::new(),
             roi: Some(NormalizedRoi {
                 x: 0.5,
                 y: 0.5,
                 w: 0.5,
                 h: 0.5,
             }),
+            rois: Vec::new(),
             roi_px: None,
+            collage: false,
             max_dim: None,
             out_path: Some(roi_png.clone()),
             format: InspectFormat::Json,
@@ -153,4 +159,41 @@ fn end_to_end_index_cache_and_inspect_synthetic_video() {
     assert_eq!(roi_out.frame_width, 960);
     assert_eq!(roi_out.frame_height, 540);
     assert!(roi_png.is_file());
+
+    // Collage inspect across 2 timestamps + per-tile ROI packs into one labeled image.
+    let collage_png = tmp.path().join("collage.png");
+    let collage_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            time_sec: 1.0,
+            times_sec: vec![1.0, 5.0],
+            roi: None,
+            rois: vec![
+                NormalizedRoi {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 0.5,
+                },
+                NormalizedRoi {
+                    x: 0.5,
+                    y: 0.5,
+                    w: 0.5,
+                    h: 0.5,
+                },
+            ],
+            roi_px: None,
+            collage: true,
+            max_dim: None,
+            out_path: Some(collage_png.clone()),
+            format: InspectFormat::Json,
+            budget_warn: 5,
+            cache_dir: Some(cache_dir),
+            ffmpeg_path: None,
+            ffprobe_path: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(collage_out.collage_items.as_ref().map(Vec::len), Some(2));
+    assert!(collage_png.is_file());
 }

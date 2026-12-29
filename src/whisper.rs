@@ -91,13 +91,22 @@ pub fn ensure_model(model_name: &str, cache_dir: &Path) -> Result<PathBuf> {
         )));
     }
 
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = bytes_to_hex(hasher.finalize().as_ref());
     eprintln!(
         "[vdr] downloaded {} MB (sha256: {digest})",
         total / (1024 * 1024)
     );
     std::fs::rename(&tmp, &target)?;
     Ok(target)
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Transcribes 16 kHz mono f32 PCM samples using `whisper-rs`.

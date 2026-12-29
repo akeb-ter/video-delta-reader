@@ -200,10 +200,8 @@ fn analyze_tiles(
     let mut total_diff_sum: u64 = 0;
     let mut peak_tile_score = 0.0f64;
     let mut active_tiles = 0usize;
-    let mut min_tx = cols;
-    let mut min_ty = rows;
-    let mut max_tx = 0usize;
-    let mut max_ty = 0usize;
+    let mut grid = vec![false; cols * rows];
+    let mut scores = vec![0.0f64; cols * rows];
 
     for ty in 0..rows {
         let y0 = ty * tile_h;
@@ -241,20 +239,22 @@ fn analyze_tiles(
             }
             if changed_frac >= tile_active_ratio {
                 active_tiles += 1;
-                min_tx = min_tx.min(tx);
-                min_ty = min_ty.min(ty);
-                max_tx = max_tx.max(tx);
-                max_ty = max_ty.max(ty);
+                let gidx = ty * cols + tx;
+                grid[gidx] = true;
+                scores[gidx] = tile_score;
             }
         }
     }
+
+    let (min_tx, min_ty, max_tx, max_ty, kept_roi) =
+        compute_pruned_roi_bounds(&grid, &scores, cols, rows, active_tiles);
 
     let total_tiles = (cols * rows).max(1);
     let total_pixels = (w * h).max(1);
     let motion_score = (total_diff_sum as f64 / total_pixels as f64) / 255.0;
     let active_tile_fraction = active_tiles as f64 / total_tiles as f64;
 
-    let changed_roi = if active_tiles > 0 {
+    let changed_roi = if kept_roi {
         let rx = (min_tx * tile_w) as f64 / w as f64;
         let ry = (min_ty * tile_h) as f64 / h as f64;
         let rx2 = if max_tx + 1 == cols {
@@ -284,6 +284,76 @@ fn analyze_tiles(
         active_tile_fraction,
         changed_roi,
     }
+}
+
+/// Drops isolated peripheral single-tile cursor jitter unless it is the sole active cluster
+/// or carries a strong signal (`tile_score >= 0.25`).
+fn compute_pruned_roi_bounds(
+    grid: &[bool],
+    scores: &[f64],
+    cols: usize,
+    rows: usize,
+    active_tiles: usize,
+) -> (usize, usize, usize, usize, bool) {
+    if active_tiles == 0 {
+        return (cols, rows, 0, 0, false);
+    }
+    let mut kept = vec![false; grid.len()];
+    let mut kept_count = 0usize;
+
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let idx = ty * cols + tx;
+            if !grid[idx] {
+                continue;
+            }
+            let mut has_neighbor = false;
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = tx as isize + dx;
+                    let ny = ty as isize + dy;
+                    if nx >= 0
+                        && nx < cols as isize
+                        && ny >= 0
+                        && ny < rows as isize
+                        && grid[ny as usize * cols + nx as usize]
+                    {
+                        has_neighbor = true;
+                        break;
+                    }
+                }
+                if has_neighbor {
+                    break;
+                }
+            }
+            if has_neighbor || active_tiles <= 2 || scores[idx] >= 0.25 {
+                kept[idx] = true;
+                kept_count += 1;
+            }
+        }
+    }
+
+    let source = if kept_count > 0 { &kept } else { grid };
+    let mut min_tx = cols;
+    let mut min_ty = rows;
+    let mut max_tx = 0usize;
+    let mut max_ty = 0usize;
+    let mut any = false;
+    for ty in 0..rows {
+        for tx in 0..cols {
+            if source[ty * cols + tx] {
+                min_tx = min_tx.min(tx);
+                min_ty = min_ty.min(ty);
+                max_tx = max_tx.max(tx);
+                max_ty = max_ty.max(ty);
+                any = true;
+            }
+        }
+    }
+    (min_tx, min_ty, max_tx, max_ty, any)
 }
 
 /// Computes a 64-bin normalized luminance histogram.

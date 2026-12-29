@@ -161,7 +161,7 @@ pub fn build_cached_index(
             has_audio: audio.has_audio,
             peak_db: audio.peak_db,
             transcript_source: audio.transcript_source.clone(),
-            silence_spans: audio.silence_spans.clone(),
+            silence_spans: compact_silence_spans(&audio.silence_spans),
         },
         events,
         scenes,
@@ -217,7 +217,7 @@ pub fn project_index(
     let auto_downgraded = chosen_level != cfg.level;
     let drill_down_hint = if auto_downgraded {
         Some(format!(
-            "Auto-downgraded from '{}' to '{}' (~{} tokens > max_tokens {}). Drill down with `--level {} --start <t0> --end <t1>`.",
+            "Auto-downgraded from '{}' to '{}' (~{} tokens > max_tokens {}). Drill down with `--level {} --start <t0> --end <t1>`; inspect via `vdr inspect <src> --time <suggested_ts> --roi <changed_roi>` (or `--times ... --collage`).",
             cfg.level.as_str(),
             chosen_level.as_str(),
             est_tokens,
@@ -225,9 +225,9 @@ pub fn project_index(
             cfg.level.as_str()
         ))
     } else if chosen_level == IndexLevel::Chapters && cached.scenes.len() > cached.chapters.len() {
-        Some("Drill into any chapter with `--level scenes --start <t0> --end <t1>`.".into())
+        Some("Drill down: `--level scenes --start <t0> --end <t1>`; inspect via `--time <suggested_ts> --roi <changed_roi>`.".into())
     } else if chosen_level == IndexLevel::Scenes && cached.events.len() > cached.scenes.len() {
-        Some("Inspect fine edits with `--level events --start <t0> --end <t1>`.".into())
+        Some("Fine edits: `--level events --start <t0> --end <t1>`; inspect via `vdr inspect --times t1,t2 --collage`.".into())
     } else {
         None
     };
@@ -398,7 +398,7 @@ fn build_events(
             }
         };
 
-        let note = build_event_note(event_type, suggested_ts, union_roi, audio, start, end);
+        let note = build_event_note(event_type, peak_tile, audio, start, end);
 
         events.push(TimelineEvent {
             id: next_id,
@@ -508,7 +508,7 @@ fn build_scenes(
                 audio_peak_db: audio_peak_in_span(&audio.windows, start, end),
                 transcript: transcript_in_span(&audio.segments, start, end),
                 ocr_snippet: None,
-                note: build_event_note(event_type, suggested_ts, union_roi, audio, start, end),
+                note: build_event_note(event_type, peak_tile, audio, start, end),
             });
 
             next_id += 1;
@@ -602,8 +602,7 @@ fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<Timeli
 
 fn build_event_note(
     event_type: &str,
-    suggested_ts: f64,
-    roi: Option<[f64; 4]>,
+    peak_tile_score: f64,
     audio: &AudioAnalysis,
     start: f64,
     end: f64,
@@ -612,21 +611,43 @@ fn build_event_note(
         .silence_spans
         .iter()
         .any(|[s0, s1]| *s0 <= start && *s1 >= end);
-    if event_type == "scene" && !silent {
-        return None;
+    match (event_type, silent, peak_tile_score >= 0.45) {
+        ("scroll", true, _) => Some("scroll during silence".into()),
+        ("scroll", false, _) => Some("scroll".into()),
+        ("scene_cut", _, _) => None,
+        (_, true, _) => Some("silent span".into()),
+        (_, false, true) => Some("high-delta burst".into()),
+        _ => None,
     }
-    let mut parts = Vec::new();
-    if let Some([x, y, w, h]) = roi {
-        parts.push(format!(
-            "settled frame at t={suggested_ts}; inspect with `--roi {x},{y},{w},{h}`"
-        ));
-    } else {
-        parts.push(format!("settled frame at t={suggested_ts}"));
+}
+
+/// Merges brief <1.5s gaps between silence spans and caps output to the top 10 longest spans.
+pub fn compact_silence_spans(spans: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if spans.is_empty() {
+        return Vec::new();
     }
-    if silent {
-        parts.push("silent span".into());
+    let mut merged: Vec<[f64; 2]> = Vec::with_capacity(spans.len());
+    for &[s, e] in spans {
+        if let Some(last) = merged.last_mut()
+            && s - last[1] < 1.5
+        {
+            last[1] = last[1].max(e);
+            continue;
+        }
+        merged.push([round4(s), round4(e)]);
     }
-    Some(parts.join("; "))
+    if merged.len() <= 10 {
+        return merged;
+    }
+    let mut ranked: Vec<(usize, f64)> = merged
+        .iter()
+        .enumerate()
+        .map(|(i, [s, e])| (i, e - s))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(10);
+    ranked.sort_by_key(|(i, _)| *i);
+    ranked.into_iter().map(|(i, _)| merged[i]).collect()
 }
 
 /// Computes the tight union bounding box of two normalized `[x, y, w, h]` ROIs.

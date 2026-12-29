@@ -67,14 +67,14 @@ cargo build --release --features whisper
 # 1. Index a local coding tutorial (cached in OS cache dir after first run)
 vdr index tutorial.mp4
 
-# 2. High-detail Sobel edge mode for subtle IDE edits + external subtitles
-vdr index tutorial.mp4 --detail edge --transcript-file tutorial.vtt
+# 2. High-detail Sobel edge mode + zero-config OS OCR + external/YouTube subtitles
+vdr index tutorial.mp4 --detail edge --ocr auto --transcript-file tutorial.vtt
 
 # 3. Drill down into a specific window of a 2-hour recording
 vdr index long_workshop.mp4 --level events --start 1200 --end 1380
 
-# 4. Inspect a settled frame with a normalized ROI from changed_roi
-vdr inspect tutorial.mp4 --time 42.5 --roi 0.5,0.6667,0.5,0.3333
+# 4. Pack 3 targeted ROI crops into one labeled Stage-2 collage image
+vdr inspect tutorial.mp4 --times 12.5,42.5,89.0 --rois "0.5,0.6,0.5,0.4;0,0.2,0.9,0.35;0,0,1,1" --collage
 
 # 5. Cache management
 vdr cache list
@@ -97,8 +97,9 @@ Add `--rubric benches/rubrics/example_coding_tutorial.json` (and optionally `--r
 
 ## Roadmap
 
-- **v0.1.0 (Current)**: Lean Rust CLI (`index`, `inspect`, `doctor`, `cache`), `SKILL.md`, OS cache, `yt-dlp` URL support, optional `whisper-rs`, and CI/CD release matrix.
-- **v0.2.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
+- **v0.1.0**: Lean Rust CLI (`index`, `inspect`, `doctor`, `cache`), `SKILL.md`, OS cache, `yt-dlp` URL support, optional `whisper-rs`, and CI/CD release matrix ([archived benchmark](docs/reports/v0.1.0-youtube-benchmark.md)).
+- **v0.2.0 (Current)**: `--ocr auto` (`tesseract` / Windows WinRT OCR / macOS Vision), `--collage` multi-ROI frame packing, cursor-jitter ROI filtering, index token compression, automatic YouTube subtitle fetching + rolling `.vtt` deduplication, and non-HLS stream resilience.
+- **v0.3.0**: Native `vdr mcp` stdio JSON-RPC server reusing the `video_delta_reader` library crate.
 
 ## License
 
