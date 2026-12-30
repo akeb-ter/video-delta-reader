@@ -31,7 +31,11 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
 
 ## Demo Video
 
-> **[▶ Watch the 80-Second Demo (Coming Soon)](https://youtu.be/TODO-DEMO-VIDEO-ID)** <!-- TODO: replace with live YouTube demo URL or thumbnail embed -->
+<p align="center">
+  <img src="docs/assets/demo-teaser.gif" width="720" alt="Video Delta Reader 48-second demo teaser" />
+</p>
+
+> **[▶ Watch the Full 48-Second Demo (Coming Soon)](https://youtu.be/TODO-DEMO-VIDEO-ID)** <!-- TODO: replace with live YouTube demo URL or thumbnail embed -->
 
 ---
 
@@ -104,7 +108,17 @@ Paste this directly into **Claude Code**, **Cursor**, **Antigravity**, or **Code
 Install and configure Video Delta Reader (vdr) from https://github.com/akeb-ter/video-delta-reader:
 1. Check if `ffmpeg` and `ffprobe` are on PATH (if missing, install via winget on Windows, brew on macOS, or apt on Linux).
 2. Add the MCP server `{ "command": "npx", "args": ["-y", "vdr-mcp"] }` to my MCP config as `vdr`.
-3. Whenever I ask you to analyze a local video, always call `video_index` first to read the compact JSON timeline, then call `video_inspect` sparingly on specific timestamps/ROIs (use `return_mode: "path"` if you can read local PNG files, or `mode: "whole"` for silent videos).
+3. Install the `/vdr` slash command from `commands/vdr.md` (or `.claude/commands/vdr.md` for Claude Code) so I can run `/vdr <video_path_or_url> [question]`.
+4. Whenever I ask you to analyze a local video, always call `video_index` first to read the compact JSON timeline, then call `video_inspect` sparingly on specific timestamps/ROIs (use `return_mode: "path"` if you can read local PNG files, or `mode: "whole"` for silent videos).
+```
+
+### Slash Command (`/vdr`)
+
+Drop [`commands/vdr.md`](commands/vdr.md) (pre-wired for Claude Code at [`.claude/commands/vdr.md`](.claude/commands/vdr.md)) into your agent commands folder and run:
+
+```text
+/vdr race.mp4 "find the sprint peak and read watts/HR"
+/vdr silent_cooking.mp4 "list every step from visuals only"
 ```
 
 ### Prerequisites
