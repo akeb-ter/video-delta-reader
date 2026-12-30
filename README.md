@@ -29,9 +29,15 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
 
 ---
 
+## Demo Video
+
+> **[▶ Watch the 80-Second Demo (Coming Soon)](https://youtu.be/TODO-DEMO-VIDEO-ID)** <!-- TODO: replace with live YouTube demo URL or thumbnail embed -->
+
+---
+
 ## Visual Proof #1: Multi-Layer Ghost Font Reveal
 
-Frontier VLMs fail to read Mixfont's Ghost Font even on raw frames because static frames look like pure random noise. `vdr`'s pure-Rust motion-compensated residual engine (`--reveal layers` / `bg-comp`) separates the moving foreground message (**`ONLY A HUMAN CAN READ THIS`**) from the static decoy (**`WRITTEN IN GHOST FONT`**) locally with zero API calls:
+Frontier VLMs fail to read [Mixfont](https://www.mixfont.com/)'s **Ghost Font** even on raw frames because static frames look like pure random noise. `vdr`'s pure-Rust motion-compensated residual engine (`--reveal layers` / `bg-comp`) separates the moving foreground message (**`ONLY A HUMAN CAN READ THIS`**) from the static decoy (**`WRITTEN IN GHOST FONT`**) locally with zero API calls:
 
 ![vdr Ghost Font multi-layer reveal separating moving foreground from static decoy](docs/assets/ghost-font-reveal.png)
 
@@ -55,9 +61,38 @@ Measured across 12 YouTube videos (**7,523.46 s / 2.09 hours**) covering coding 
 
 *\*Source footnote:* The 1h 10m Central Park Road Race (#9) source stream downloaded for benchmarking was `640×360` resolution; `vdr` located the final sprint finish and peak telemetry HUD (`601 W`, `48 km/h`, `197 bpm`) in 2 inspect calls without scanning the full hour blindly. Baseline B numbers reflect standard 1 FPS `1080p` vision-API frame costs (`1,105 tok/s` OpenAI, `1,560 tok/s` Claude).
 
+<details>
+<summary><strong>All 12 Benchmark Video Sources</strong></summary>
+
+1. [Rust in 100 Seconds](https://www.youtube.com/watch?v=5C_HPTJg5ek) — Coding / tiny text (`1920×1080`, 148.6s)
+2. [Screen Recording Auto-Zoom Demo](https://www.youtube.com/watch?v=Mt1uAzcCxJ0) — Rapid UI / pan-zoom (`1920×1080`, 95.3s)
+3. [Survival Shelter Build (No Talking)](https://www.youtube.com/watch?v=skcqFTi3s_A) — Zero-speech progression (`1920×1080`, 1,247.6s)
+4. [Silent ASMR Cooking](https://www.youtube.com/watch?v=86NHFK1RAJ0) — Zero-speech vertical Short (`608×1080`, 17.9s)
+5. [4K Fixed Traffic CCTV](https://www.youtube.com/watch?v=eO19UTm93GQ) — CCTV / license plate ROI (`3840×2160`, 47.7s)
+6. [Red Light Violation Dashcam](https://www.youtube.com/watch?v=I01ORKkV-C4) — Vertical dashcam (`608×1080`, 12.2s)
+7. [Broken Traffic Lights Intersection](https://www.youtube.com/watch?v=goeU8KsBkcE) — Dense multi-car motion (`608×1080`, 12.0s)
+8. [UAE Tour Sprint On-Bike POV](https://www.youtube.com/watch?v=BFvhh5kx6sA) — High-motion sports POV (`1920×1080`, 45.1s)
+9. [Central Park Road Race (1h 10m + Telemetry)](https://www.youtube.com/watch?v=sbP5Uhx7ebE) — Long-form telemetry (`640×360`, 4,219.3s)
+10. [The Monkey Business Illusion](https://www.youtube.com/watch?v=IGQmdoK_ZfY) — Subtle background changes (`854×480`, 101.6s)
+11. [The Essence of Calculus (3Blue1Brown)](https://www.youtube.com/watch?v=WUvTyaaNkzM) — Animated math / equations (`1280×720`, 1,024.4s)
+12. [NIKE Commercial Editing Breakdown](https://www.youtube.com/watch?v=XHfyp-v4ctw) — Fast-cut pacing (`1920×960`, 551.8s)
+
+</details>
+
 ---
 
 ## 30-Second Quickstart
+
+### Prompt for Your AI Agent (1-Copy Setup)
+
+Paste this directly into **Claude Code**, **Cursor**, **Antigravity**, or **Codex** to install and configure `vdr`:
+
+```text
+Install and configure Video Delta Reader (vdr) for me:
+1. Check if `ffmpeg` and `ffprobe` are on PATH (if missing, install via winget on Windows, brew on macOS, or apt on Linux).
+2. Add the MCP server `{ "command": "npx", "args": ["-y", "vdr-mcp"] }` to my MCP config as `vdr`.
+3. Whenever I ask you to analyze a local video, always call `video_index` first to read the compact JSON timeline, then call `video_inspect` sparingly on specific timestamps/ROIs (use `return_mode: "path"` if you can read local PNG files, or `mode: "whole"` for silent videos).
+```
 
 ### Prerequisites
 
