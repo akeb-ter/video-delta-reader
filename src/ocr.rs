@@ -8,6 +8,21 @@ use crate::error::{Result, VdrError};
 use crate::ffmpeg::{ToolPaths, encode_capped_png, extract_single_frame_png, find_on_path};
 
 const MAX_OCR_SNIPPET_CHARS: usize = 200;
+const TESSERACT_TIMEOUT_SECS: u64 = 15;
+
+/// Returns a non-fatal OS-appropriate note when OCR was requested but no backend is available.
+pub fn missing_ocr_note() -> String {
+    if cfg!(target_os = "macos") {
+        "no OCR backend found in PATH; install via `brew install tesseract` for local OCR"
+            .to_string()
+    } else if cfg!(target_os = "windows") {
+        "no OCR backend found in PATH; install tesseract or ensure PowerShell WinRT OCR is available"
+            .to_string()
+    } else {
+        "tesseract not found in PATH; install via `sudo apt install tesseract-ocr` for local OCR"
+            .to_string()
+    }
+}
 
 /// Detects the best available built-in / zero-config OCR backend on this system.
 pub fn detect_ocr_backend() -> Option<&'static str> {
@@ -152,15 +167,47 @@ fn run_custom_ocr(ocr_cmd: &str, img_path: &Path) -> Result<Option<String>> {
 }
 
 fn run_tesseract(img_path: &Path) -> Result<Option<String>> {
-    let out = Command::new("tesseract")
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("tesseract")
         .arg(img_path)
         .args(["stdout", "--psm", "6", "-l", "eng", "--loglevel", "quiet"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| VdrError::Ocr(format!("failed to launch tesseract: {e}")))?;
-    if !out.status.success() {
+
+    let deadline = Instant::now() + Duration::from_secs(TESSERACT_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!(
+                        "warning: tesseract timed out after {TESSERACT_TIMEOUT_SECS}s on {}",
+                        img_path.display()
+                    );
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(VdrError::Ocr(format!("failed waiting on tesseract: {e}")));
+            }
+        }
+    };
+    if !status.success() {
         return Ok(None);
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut text);
+    }
     Ok((!text.trim().is_empty()).then_some(text))
 }
 

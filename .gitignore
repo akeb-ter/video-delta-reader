@@ -1,6 +1,7 @@
 /target/
 .vdr-cache/
 *.png
+!docs/assets/*.png
 *.mp4
 *.mkv
 *.mov

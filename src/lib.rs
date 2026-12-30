@@ -5,6 +5,7 @@ pub mod delta;
 pub mod error;
 pub mod ffmpeg;
 pub mod inspect;
+pub mod mcp;
 pub mod motion;
 pub mod ocr;
 pub mod source;

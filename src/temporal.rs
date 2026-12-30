@@ -98,7 +98,7 @@ impl WindowAccum {
         let len = (self.width as usize) * (self.height as usize);
         debug_assert_eq!(rgb24.len(), len * 3);
         let mut gray = Vec::with_capacity(len);
-        for px in rgb24.chunks_exact(3) {
+        for px in rgb24.as_chunks::<3>().0 {
             let y = (54 * u32::from(px[0]) + 183 * u32::from(px[1]) + 19 * u32::from(px[2])) >> 8;
             gray.push(y.min(255) as u8);
         }
@@ -1334,7 +1334,7 @@ fn render_rgb_split_image(w: u32, h: u32, mid_rgb: &[u8], mid_gray: &[u8]) -> Re
     let mut r_buf = Vec::with_capacity(len);
     let mut g_buf = Vec::with_capacity(len);
     let mut b_buf = Vec::with_capacity(len);
-    for px in mid_rgb.chunks_exact(3) {
+    for px in mid_rgb.as_chunks::<3>().0 {
         r_buf.push(px[0]);
         g_buf.push(px[1]);
         b_buf.push(px[2]);

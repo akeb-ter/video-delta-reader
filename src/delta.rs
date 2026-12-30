@@ -104,7 +104,7 @@ impl DeltaAnalyzer {
         let pixels = (self.profile.analysis_width * self.profile.analysis_height) as usize;
         debug_assert_eq!(rgb24.len(), pixels * 3);
         let mut gray = Vec::with_capacity(pixels);
-        for px in rgb24.chunks_exact(3) {
+        for px in rgb24.as_chunks::<3>().0 {
             let y = (54 * u32::from(px[0]) + 183 * u32::from(px[1]) + 19 * u32::from(px[2])) >> 8;
             gray.push(y.min(255) as u8);
         }
@@ -198,13 +198,11 @@ impl DeltaAnalyzer {
 
         let mut is_scene_cut = hist_distance >= self.profile.scene_cut_hist_threshold;
         let mut split_cut_roi = None;
-        if !is_scene_cut {
-            if let Some(half) = tile_stats.split_cut_half {
-                let half_hist_d = compute_half_hist_l1(&self.prev_raw, raw_gray, w, h, half);
-                if half_hist_d >= 0.35 {
-                    is_scene_cut = true;
-                    split_cut_roi = Some(half.roi());
-                }
+        if !is_scene_cut && let Some(half) = tile_stats.split_cut_half {
+            let half_hist_d = compute_half_hist_l1(&self.prev_raw, raw_gray, w, h, half);
+            if half_hist_d >= 0.35 {
+                is_scene_cut = true;
+                split_cut_roi = Some(half.roi());
             }
         }
         let pattern = if is_scene_cut {
@@ -600,7 +598,7 @@ pub fn hist_l1_slice(a: &[f64], b: &[f64]) -> f64 {
 fn compute_rgb_hist27(rgb: &[u8]) -> Vec<f64> {
     let mut counts = [0u32; 27];
     let n = rgb.len() / 3;
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let rb = (px[0] as usize * 3 / 256).min(2);
         let gb = (px[1] as usize * 3 / 256).min(2);
         let bb = (px[2] as usize * 3 / 256).min(2);
@@ -762,7 +760,7 @@ fn top_color_swatches(rgb: &[u8]) -> Vec<String> {
         ("purple", 0),
     ];
     let total = (rgb.len() / 3).max(1);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let (r, g, b) = (px[0], px[1], px[2]);
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);

@@ -89,6 +89,18 @@ fn verify_override(tool: &str, path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Maps a subprocess spawn `io::Error` into an OS-aware `MissingTool` error on `NotFound`.
+fn map_spawn_error(tool: &str, err: std::io::Error) -> VdrError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        VdrError::MissingTool {
+            tool: tool.to_string(),
+            install_hint: install_hint_for(tool),
+        }
+    } else {
+        VdrError::Io(err)
+    }
+}
+
 /// Checks whether a binary exists via `override_path` or on `PATH`.
 pub fn resolve_binary(name: &str, override_path: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = override_path {
@@ -232,7 +244,8 @@ pub fn probe_video(tools: &ToolPaths, input: &Path) -> Result<VideoMeta> {
             "-show_streams",
         ])
         .arg(input)
-        .output()?;
+        .output()
+        .map_err(|e| map_spawn_error("ffprobe", e))?;
 
     if !out.status.success() {
         return Err(VdrError::ToolFailed {
@@ -567,7 +580,7 @@ impl PcmReader {
             return Ok(false);
         }
         out.reserve(sample_count);
-        for pair in self.raw_buf[..sample_count * 2].chunks_exact(2) {
+        for pair in self.raw_buf[..sample_count * 2].as_chunks::<2>().0 {
             out.push(i16::from_le_bytes([pair[0], pair[1]]));
         }
         if self.finished {

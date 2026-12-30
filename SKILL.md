@@ -5,7 +5,9 @@ description: Read and inspect local or remote videos token-efficiently using Tem
 
 # Video Delta Reader (`vdr`) Skill
 
-Never dump 1 FPS frames or contact sheets into context. Always use the **2-stage Temporal Delta Compression + Zoom-On-Demand** loop via `vdr`.
+Never dump 1 FPS frames or contact sheets into context. Always use the **2-stage Temporal Delta Compression + Zoom-On-Demand** loop via `vdr` (CLI or native MCP server `vdr mcp` / `npx -y vdr-mcp` exposing `video_index` and `video_inspect`).
+
+> **MCP tip:** For terminal agents (Antigravity, Claude Code), pass `return_mode: "path"` to `video_inspect` to read the PNG from disk, or omit it for inline base64 `ImageContent` (ideal for Claude Desktop/Cursor). `vdr mcp` accepts **local files only**.
 
 ## Prerequisites Check
 

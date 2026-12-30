@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.akeb-ter/video-delta-reader",
+  "title": "Video Delta Reader (vdr)",
+  "description": "Read 2-hour videos in 98% fewer tokens. Pure-Rust Temporal Delta Compression + Zoom-On-Demand MCP server for local video files.",
+  "version": "0.7.0",
+  "websiteUrl": "https://github.com/akeb-ter/video-delta-reader",
+  "repository": {
+    "url": "https://github.com/akeb-ter/video-delta-reader",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "vdr-mcp",
+      "version": "0.7.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

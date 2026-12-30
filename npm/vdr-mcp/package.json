@@ -1,0 +1,30 @@
+{
+  "name": "vdr-mcp",
+  "version": "0.7.0",
+  "description": "MCP server launcher for Video Delta Reader (vdr) — Temporal Delta Compression + Zoom-On-Demand video reader",
+  "mcpName": "io.github.akeb-ter/video-delta-reader",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/akeb-ter/video-delta-reader.git"
+  },
+  "homepage": "https://github.com/akeb-ter/video-delta-reader",
+  "bin": {
+    "vdr-mcp": "bin/vdr-mcp.js"
+  },
+  "files": [
+    "bin/vdr-mcp.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "video",
+    "llm",
+    "agent",
+    "vdr",
+    "ffmpeg"
+  ]
+}

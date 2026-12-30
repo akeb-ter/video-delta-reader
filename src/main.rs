@@ -33,6 +33,8 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Inspect or clear the local vdr cache.
     Cache(CacheArgs),
+    /// Run native MCP server over stdio exposing `video_index` and `video_inspect`.
+    Mcp,
 }
 
 #[derive(Args)]
@@ -387,6 +389,12 @@ fn run() -> Result<()> {
                     println!("cleared cache at {}", dir.display());
                 }
             }
+        }
+        Commands::Mcp => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(video_delta_reader::mcp::run_stdio_server())?;
         }
     }
     Ok(())

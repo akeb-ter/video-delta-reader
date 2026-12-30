@@ -16,7 +16,7 @@ use crate::delta::{
 use crate::error::Result;
 use crate::ffmpeg::{ToolPaths, VideoMeta};
 use crate::motion::prepare_for_ocr;
-use crate::ocr::{extract_ocr_batch, extract_ocr_on_images};
+use crate::ocr::{detect_ocr_backend, extract_ocr_batch, extract_ocr_on_images, missing_ocr_note};
 use crate::temporal::{TemporalSignal, probe_candidate_scenes, run_reveal_transform};
 
 /// Compact JSON Event Stream response returned by `vdr index`.
@@ -51,6 +51,8 @@ pub struct IndexMeta {
     pub total_chapters: usize,
     pub estimated_tokens: usize,
     pub cache_hit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drill_down_hint: Option<String>,
 }
@@ -137,6 +139,8 @@ pub struct CachedIndex {
     pub temporal_probe: String,
     #[serde(default)]
     pub temporal_windows_probed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_note: Option<String>,
     pub audio: AudioSummary,
     pub events: Vec<TimelineEvent>,
     pub scenes: Vec<TimelineEvent>,
@@ -198,7 +202,13 @@ pub fn build_cached_index(
         0
     };
 
+    let mut ocr_note: Option<String> = None;
     if let Some(ocr_cmd) = &cfg.ocr_cmd {
+        if ocr_cmd.eq_ignore_ascii_case("auto") && detect_ocr_backend().is_none() {
+            let note = missing_ocr_note();
+            eprintln!("warning: {note}");
+            ocr_note = Some(note);
+        }
         let targets: Vec<(usize, f64, Option<crate::config::PixelRect>)> = scenes
             .iter()
             .enumerate()
@@ -362,6 +372,7 @@ pub fn build_cached_index(
         detected_profile,
         temporal_probe: cfg.temporal_probe.as_str().to_string(),
         temporal_windows_probed,
+        ocr_note,
         audio: AudioSummary {
             has_audio: audio.has_audio,
             peak_db: audio.peak_db,
@@ -497,6 +508,7 @@ fn assemble_response(
             total_chapters: cached.chapters.len(),
             estimated_tokens,
             cache_hit,
+            ocr_note: cached.ocr_note.clone(),
             drill_down_hint,
         },
         audio: cached.audio.clone(),
