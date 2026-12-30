@@ -10,7 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-000000.svg?style=flat-square" alt="License: MIT" />
-  <img src="https://img.shields.io/github/v/release/akeb-ter/video-delta-reader?include_prereleases&style=flat-square&color=FF4444" alt="Release" />
+  <img src="https://img.shields.io/badge/version-v0.7.0-FF4444.svg?style=flat-square" alt="Version v0.7.0" />
   <img src="https://img.shields.io/badge/MCP_Registry-io.github.akeb--ter%2Fvideo--delta--reader-111111?style=flat-square" alt="MCP Registry" />
 </p>
 
@@ -37,7 +37,7 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
 
 ## Visual Proof #1: Multi-Layer Ghost Font Reveal
 
-Frontier VLMs fail to read [Mixfont](https://www.mixfont.com/)'s **Ghost Font** even on raw frames because static frames look like pure random noise. `vdr`'s pure-Rust motion-compensated residual engine (`--reveal layers` / `bg-comp`) separates the moving foreground message (**`ONLY A HUMAN CAN READ THIS`**) from the static decoy (**`WRITTEN IN GHOST FONT`**) locally with zero API calls:
+Frontier VLMs fail to read [Mixfont's Ghost Font](https://www.mixfont.com/ghost-font) even on raw frames because static frames look like pure random noise. `vdr`'s pure-Rust motion-compensated residual engine (`--reveal layers` / `bg-comp`) separates the moving foreground message (**`ONLY A HUMAN CAN READ THIS`**) from the static decoy (**`WRITTEN IN GHOST FONT`**) locally with zero API calls:
 
 ![vdr Ghost Font multi-layer reveal separating moving foreground from static decoy](docs/assets/ghost-font-reveal.png)
 
@@ -81,6 +81,19 @@ Measured across 12 YouTube videos (**7,523.46 s / 2.09 hours**) covering coding 
 
 ---
 
+## Use Cases
+
+| Use Case | What `vdr` Does |
+| :--- | :--- |
+| **Coding Tutorials & Rapid UI** | Detects subtle IDE/terminal edits (`--detail edge`), runs local OCR, and crops exact code blocks at native resolution instead of blurry full-frame contact sheets. |
+| **Silent / Visual Progression** | Turns zero-speech videos (cooking, builds, product demos) into pure-visual scene summaries + paginated `3×3` `--whole` storyboards with zero audio required. |
+| **Dashcam & CCTV Review** | Pinpoints crossing/motion events, splits quadrants automatically, and zooms into license plates or traffic lights via `--roi-from-event <id>`. |
+| **Sports Telemetry & Long-Form** | Indexes 1–3 hour races, podcasts, or workshops in seconds on CPU, jumps straight to the final sprint, and reads HUD watts/speed/HR without scanning the whole file. |
+| **Ad & Editing Breakdowns** | Maps scene cuts for cut-per-minute pacing analysis and pulls hook shots from the opening seconds of commercials or Shorts (`≤768px` portrait collages). |
+| **Optical Illusions & Hidden Motion** | Separates moving foreground messages from static noise or decoy trails (`--reveal layers \| bg-comp`), catching cues single-frame VLMs miss. |
+
+---
+
 ## 30-Second Quickstart
 
 ### Prompt for Your AI Agent (1-Copy Setup)
@@ -88,7 +101,7 @@ Measured across 12 YouTube videos (**7,523.46 s / 2.09 hours**) covering coding 
 Paste this directly into **Claude Code**, **Cursor**, **Antigravity**, or **Codex** to install and configure `vdr`:
 
 ```text
-Install and configure Video Delta Reader (vdr) for me:
+Install and configure Video Delta Reader (vdr) from https://github.com/akeb-ter/video-delta-reader:
 1. Check if `ffmpeg` and `ffprobe` are on PATH (if missing, install via winget on Windows, brew on macOS, or apt on Linux).
 2. Add the MCP server `{ "command": "npx", "args": ["-y", "vdr-mcp"] }` to my MCP config as `vdr`.
 3. Whenever I ask you to analyze a local video, always call `video_index` first to read the compact JSON timeline, then call `video_inspect` sparingly on specific timestamps/ROIs (use `return_mode: "path"` if you can read local PNG files, or `mode: "whole"` for silent videos).
