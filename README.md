@@ -1,10 +1,18 @@
-# Video Delta Reader (`vdr`)
+<p align="center">
+  <img src="docs/assets/logo.svg" width="112" height="112" alt="Video Delta Reader logo" />
+</p>
 
-**Read 2-hour videos in 98% fewer tokens. Pure-Rust CLI & MCP server.**
+<h1 align="center">Video Delta Reader (<code>vdr</code>)</h1>
 
-![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![Release](https://img.shields.io/github/v/release/akeb-ter/video-delta-reader?include_prereleases)
-![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.akeb--ter%2Fvideo--delta--reader-purple)
+<p align="center">
+  <strong>Read 2-hour videos in 98% fewer tokens. Pure-Rust CLI &amp; MCP server.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/license-MIT-000000.svg?style=flat-square" alt="License: MIT" />
+  <img src="https://img.shields.io/github/v/release/akeb-ter/video-delta-reader?include_prereleases&style=flat-square&color=FF4444" alt="Release" />
+  <img src="https://img.shields.io/badge/MCP_Registry-io.github.akeb--ter%2Fvideo--delta--reader-111111?style=flat-square" alt="MCP Registry" />
+</p>
 
 Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or huge contact sheets into the context window—burning **millions of vision tokens** on static backgrounds and unreadable downscaled text.
 
@@ -30,6 +38,8 @@ Frontier VLMs fail to read Mixfont's Ghost Font even on raw frames because stati
 ---
 
 ## Visual Proof #2: 12-Video Benchmark (98.46% Weighted Token Reduction)
+
+![Token cost scaling curve and reduction percentages across 12 real videos](docs/assets/token-curve.svg)
 
 Measured across 12 YouTube videos (**7,523.46 s / 2.09 hours**) covering coding tutorials, zero-speech construction, vertical Shorts, 4K CCTV, dashcams, sports telemetry, optical illusions, and fast-cut commercials. *(Videos #4, #6, and #7 refreshed on `vdr v0.7.0` with adaptive `≤ 768px` portrait collages & gated temporal probing; full 12-video suite totals reflect the refreshed runs.)*
 
@@ -99,21 +109,7 @@ vdr inspect ghost_font.mp4 --time 0.2 --reveal layers
 
 ## Architecture
 
-```
-Local Video (.mp4 / .mkv / .mov)  [+ http(s):// via yt-dlp in CLI only]
-        │
-        ├──► ffmpeg rawvideo (rgb24, <=320px) ──► Tile delta + cut + split-screen + hue_drift
-        │                                                       │
-        └──► ffmpeg PCM (16kHz mono s16le) ─────► RMS energy + audio class (speech/music/sfx/silent)
-                                                                │
-                                                                ▼
-                                                Timeline Packer + OS BLAKE3 Cache
-                                                                │
-                        ┌───────────────────────────────────────┴───────────────────────────────┐
-                        ▼                                                                       ▼
-         vdr mcp (stdio, rmcp v3)                                              vdr CLI (index / inspect)
-   video_index + video_inspect (image | path)                                   JSON timeline + PNG/collage
-```
+![Video Delta Reader architecture flowchart](docs/assets/architecture.svg)
 
 ## License
 
