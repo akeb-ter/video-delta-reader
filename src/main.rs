@@ -52,6 +52,10 @@ struct IndexArgs {
     #[arg(long, value_enum, default_value_t = VideoProfilePreset::Auto)]
     profile: VideoProfilePreset,
 
+    /// Normalized ROI crop `x,y,w,h` in 0.0..1.0 to restrict delta analysis (useful for split-screen/PiP).
+    #[arg(long)]
+    roi: Option<String>,
+
     /// Granularity level ('chapters', 'scenes', or 'events').
     #[arg(long, value_enum, default_value_t = IndexLevel::Scenes)]
     level: IndexLevel,
@@ -131,7 +135,7 @@ struct InspectArgs {
     input: String,
 
     /// Single timestamp in seconds to extract.
-    #[arg(long, required_unless_present_any = ["times", "auto", "whole"])]
+    #[arg(long, required_unless_present_any = ["times", "auto", "whole", "roi_from_event"])]
     time: Option<f64>,
 
     /// Comma-separated timestamps (e.g. `12.5,45.0,88.5`) to pack into one collage image.
@@ -166,7 +170,7 @@ struct InspectArgs {
     #[arg(long, default_value_t = 6)]
     max_tiles: usize,
 
-    /// Temporal or spatial-illusion reveal transform (`auto`, `diff`, `mean`, `std`, `trails`, `bg-sub`, `squint`, `stereogram`, `contrast`, `rgb-split`, `sheet`).
+    /// Temporal or spatial-illusion reveal transform (`auto`, `diff`, `mean`, `std`, `trails`, `bg-sub`, `bg-comp`, `flow`, `layers`, `squint`, `stereogram`, `contrast`, `rgb-split`, `sheet`).
     #[arg(long, value_enum)]
     reveal: Option<RevealMode>,
 
@@ -193,6 +197,10 @@ struct InspectArgs {
     /// Raw pixel ROI crop `x,y,w,h`.
     #[arg(long, conflicts_with = "roi")]
     roi_px: Option<String>,
+
+    /// Pull `changed_roi` (and default timestamp if `--time` omitted) from an indexed event ID.
+    #[arg(long, conflicts_with_all = ["roi", "roi_px"])]
+    roi_from_event: Option<usize>,
 
     /// Pack extracted tiles into one labeled composite collage PNG.
     #[arg(long)]
@@ -273,10 +281,12 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Index(args) => {
+            let roi = args.roi.as_deref().map(NormalizedRoi::parse).transpose()?;
             let cfg = IndexConfig {
                 sample_fps: args.sample_fps,
                 detail: args.detail,
                 profile_preset: args.profile,
+                roi,
                 level: args.level,
                 start_sec: args.start,
                 end_sec: args.end,
@@ -328,6 +338,7 @@ fn run() -> Result<()> {
                 roi,
                 rois,
                 roi_px,
+                roi_from_event: args.roi_from_event,
                 collage: args.collage,
                 auto_storyboard: args.auto,
                 whole_video: args.whole,

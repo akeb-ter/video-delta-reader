@@ -15,6 +15,7 @@ use crate::delta::{
 };
 use crate::error::Result;
 use crate::ffmpeg::{ToolPaths, VideoMeta};
+use crate::motion::prepare_for_ocr;
 use crate::ocr::{extract_ocr_batch, extract_ocr_on_images};
 use crate::temporal::{TemporalSignal, probe_candidate_scenes, run_reveal_transform};
 
@@ -83,6 +84,8 @@ pub struct VisualSummary {
     pub repeat_of: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evolving: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hue_drift: Option<String>,
 }
 
 /// Single event, scene, or chapter in the JSON Event Stream.
@@ -113,6 +116,8 @@ pub struct TimelineEvent {
     pub ocr_snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temporal: Option<TemporalSignal>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub signals: Vec<TemporalSignal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -219,51 +224,126 @@ pub fn build_cached_index(
             }
         }
 
-        // Also run OCR on temporal-reveal images for any scenes flagged with hidden flicker/motion text.
-        let mut reveal_imgs = Vec::new();
+        // Also run layer-tagged OCR on temporal/kinetic reveals (with dark-on-white auto-inversion).
+        let mut reveal_tasks: Vec<(usize, &'static str, image::DynamicImage)> = Vec::new();
         for (idx, scene) in scenes.iter().enumerate() {
-            let Some(sig) = &scene.temporal else {
+            let sig_list: Vec<&TemporalSignal> = if !scene.signals.is_empty() {
+                scene.signals.iter().collect()
+            } else if let Some(s) = &scene.temporal {
+                vec![s]
+            } else {
                 continue;
             };
-            let roi_px = crate::config::NormalizedRoi {
-                x: sig.roi[0],
-                y: sig.roi[1],
-                w: sig.roi[2],
-                h: sig.roi[3],
-            }
-            .to_pixel_rect(video_meta.width, video_meta.height)
-            .ok();
-            let mode = match sig.recommended_mode.as_str() {
-                "trails" => RevealMode::Trails,
-                "std" => RevealMode::Std,
-                _ => RevealMode::Diff,
-            };
+
             let start = (scene.start + 0.2).min((scene.end - 0.3).max(scene.start));
-            if let Ok(rendered) = run_reveal_transform(
-                tools,
-                video_path,
-                video_meta,
-                start,
-                cfg.temporal_window_sec,
-                roi_px,
-                mode,
-                None,
-            ) {
-                reveal_imgs.push((idx, rendered.image));
+            let mut ran_bg_comp = false;
+            let mut ran_trails = false;
+            let mut ran_classic = false;
+            for sig in sig_list {
+                let roi_px = crate::config::NormalizedRoi {
+                    x: sig.roi[0],
+                    y: sig.roi[1],
+                    w: sig.roi[2],
+                    h: sig.roi[3],
+                }
+                .to_pixel_rect(video_meta.width, video_meta.height)
+                .ok();
+
+                match sig.kind.as_str() {
+                    "kinetic_scroll" | "kinetic_similarity" | "multi_layer_motion" => {
+                        if !ran_bg_comp {
+                            ran_bg_comp = true;
+                            if let Ok(rendered) = run_reveal_transform(
+                                tools,
+                                video_path,
+                                video_meta,
+                                start,
+                                cfg.temporal_window_sec,
+                                roi_px,
+                                RevealMode::BgComp,
+                                None,
+                            ) {
+                                reveal_tasks.push((
+                                    idx,
+                                    "bg-comp",
+                                    prepare_for_ocr(&rendered.image.to_luma8()),
+                                ));
+                            }
+                        }
+                    }
+                    "static_trails_layer" => {
+                        if !ran_trails {
+                            ran_trails = true;
+                            if let Ok(rendered) = run_reveal_transform(
+                                tools,
+                                video_path,
+                                video_meta,
+                                start,
+                                cfg.temporal_window_sec,
+                                None,
+                                RevealMode::Trails,
+                                None,
+                            ) {
+                                reveal_tasks.push((
+                                    idx,
+                                    "trails",
+                                    prepare_for_ocr(&rendered.image.to_luma8()),
+                                ));
+                            }
+                        }
+                    }
+                    "velocity_layer" => {}
+                    _ => {
+                        if !ran_classic {
+                            ran_classic = true;
+                            let mode = match sig.recommended_mode.as_str() {
+                                "trails" => RevealMode::Trails,
+                                "std" => RevealMode::Std,
+                                _ => RevealMode::Diff,
+                            };
+                            if let Ok(rendered) = run_reveal_transform(
+                                tools,
+                                video_path,
+                                video_meta,
+                                start,
+                                cfg.temporal_window_sec,
+                                roi_px,
+                                mode,
+                                None,
+                            ) {
+                                reveal_tasks.push((
+                                    idx,
+                                    "reveal",
+                                    prepare_for_ocr(&rendered.image.to_luma8()),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
-        if !reveal_imgs.is_empty()
-            && let Ok(rev_results) = extract_ocr_on_images(&reveal_imgs, ocr_cmd)
-        {
-            for (idx, snippet_opt) in rev_results {
-                if let (Some(scene), Some(rev_txt)) = (scenes.get_mut(idx), snippet_opt) {
-                    let merged = match scene.ocr_snippet.take() {
-                        Some(existing) if !existing.is_empty() => {
-                            format!("{existing} | [reveal] {rev_txt}")
-                        }
-                        _ => format!("[reveal] {rev_txt}"),
+        if !reveal_tasks.is_empty() {
+            let imgs: Vec<(usize, image::DynamicImage)> = reveal_tasks
+                .iter()
+                .enumerate()
+                .map(|(task_id, (_, _, img))| (task_id, img.clone()))
+                .collect();
+            if let Ok(rev_results) = extract_ocr_on_images(&imgs, ocr_cmd) {
+                for (task_id, snippet_opt) in rev_results {
+                    let Some((scene_idx, tag, _)) = reveal_tasks.get(task_id) else {
+                        continue;
                     };
-                    scene.ocr_snippet = Some(merged.chars().take(200).collect());
+                    if let (Some(scene), Some(rev_txt)) = (scenes.get_mut(*scene_idx), snippet_opt)
+                    {
+                        let tagged = format!("[{tag}] {rev_txt}");
+                        let merged = match scene.ocr_snippet.take() {
+                            Some(existing) if !existing.is_empty() => {
+                                format!("{existing} | {tagged}")
+                            }
+                            _ => tagged,
+                        };
+                        scene.ocr_snippet = Some(merged.chars().take(320).collect());
+                    }
                 }
             }
         }
@@ -317,6 +397,7 @@ pub fn project_index(
     let mut chosen_level = cfg.level;
     let mut chosen_events = Vec::new();
     let mut est_tokens = 0usize;
+    let mut pre_downgrade_tokens = 0usize;
 
     for (idx, &lvl) in levels_to_try.iter().enumerate() {
         let slice = slice_window(level_items(cached, lvl), win_start, win_end);
@@ -333,6 +414,9 @@ pub fn project_index(
             slice.clone(),
         );
         est_tokens = estimate_json_tokens(&resp)?;
+        if idx == 0 {
+            pre_downgrade_tokens = est_tokens;
+        }
         chosen_level = lvl;
         chosen_events = slice;
         if est_tokens <= cfg.max_tokens || idx + 1 == levels_to_try.len() {
@@ -346,7 +430,7 @@ pub fn project_index(
             "Auto-downgraded from '{}' to '{}' (~{} tokens > max_tokens {}). Drill down with `--level {} --start <t0> --end <t1>`; inspect via `vdr inspect <src> --time <suggested_ts> --roi <changed_roi>` (or `--times ... --collage`).",
             cfg.level.as_str(),
             chosen_level.as_str(),
-            est_tokens,
+            pre_downgrade_tokens,
             cfg.max_tokens,
             cfg.level.as_str()
         ))
@@ -549,6 +633,7 @@ fn build_events(
             transcript: transcript_in_span(&audio.segments, start, end, is_final),
             ocr_snippet: None,
             temporal: None,
+            signals: Vec::new(),
             note,
         });
 
@@ -571,22 +656,36 @@ fn resolve_effective_profile(
     if delta.samples.is_empty() || duration <= 0.0 {
         return "screen".to_string();
     }
+    let n = delta.samples.len() as f64;
     let cuts = delta.samples.iter().filter(|s| s.is_scene_cut).count() as f64;
     let cuts_per_min = cuts / (duration / 60.0).max(0.1);
-    let mean_motion =
-        delta.samples.iter().map(|s| s.motion_score).sum::<f64>() / delta.samples.len() as f64;
+    let mean_motion = delta.samples.iter().map(|s| s.motion_score).sum::<f64>() / n;
     let local_edit_frac = delta
         .samples
         .iter()
         .filter(|s| s.pattern == ChangePattern::LocalEdit)
         .count() as f64
-        / delta.samples.len() as f64;
+        / n;
+    let static_majority_frac = delta
+        .samples
+        .iter()
+        .filter(|s| s.active_tile_fraction < 0.25 && s.hist_distance < 0.15)
+        .count() as f64
+        / n;
+    let high_peak_frac = delta
+        .samples
+        .iter()
+        .filter(|s| s.peak_tile_score >= 0.70)
+        .count() as f64
+        / n;
 
-    if cuts_per_min >= 5.0 || mean_motion >= 0.04 {
+    if cuts_per_min >= 5.0 || (mean_motion >= 0.04 && static_majority_frac < 0.60) {
         "action".to_string()
-    } else if mean_motion < 0.01 && local_edit_frac >= 0.08 {
+    } else if (static_majority_frac >= 0.60 && cuts_per_min < 8.0)
+        || (mean_motion < 0.015 && local_edit_frac >= 0.05)
+    {
         "screen".to_string()
-    } else if audio_class == Some(AudioTag::Speech) && cuts_per_min < 2.5 {
+    } else if audio_class == Some(AudioTag::Speech) && cuts_per_min < 2.5 && high_peak_frac < 0.50 {
         "talking".to_string()
     } else {
         "screen".to_string()
@@ -693,7 +792,14 @@ fn build_scenes(
                 .unwrap_or(&samples[scene_start_idx]);
             let start_hist = &samples[scene_start_idx].visual.hist_vec;
             let end_hist = &samples[end_idx].visual.hist_vec;
-            let is_evolving = (end - start) >= 25.0 && hist_l1_slice(start_hist, end_hist) >= 0.25;
+            let hue_drift = if (end - start) >= 15.0 {
+                compute_hue_drift(slice)
+            } else {
+                None
+            };
+            let is_evolving = ((end - start) >= 25.0
+                && hist_l1_slice(start_hist, end_hist) >= 0.25)
+                || hue_drift.is_some();
             let end_suggested_ts = if is_evolving {
                 Some(round4(pick_settled_timestamp(
                     samples,
@@ -710,6 +816,7 @@ fn build_scenes(
                 grid: anchor_sample.visual.grid.clone(),
                 repeat_of: None,
                 evolving: is_evolving.then_some(true),
+                hue_drift,
             });
 
             scenes.push(TimelineEvent {
@@ -729,6 +836,7 @@ fn build_scenes(
                 transcript: transcript_in_span(&audio.segments, start, end, is_end),
                 ocr_snippet: None,
                 temporal: None,
+                signals: Vec::new(),
                 note: build_event_note(event_type, peak_tile, audio, start, end),
             });
 
@@ -909,6 +1017,7 @@ fn build_chapters(scenes: &[TimelineEvent], audio: &AudioAnalysis) -> Vec<Timeli
                 transcript: transcript_preview,
                 ocr_snippet: None,
                 temporal: None,
+                signals: Vec::new(),
                 note: Some(format!(
                     "contains {} scenes; drill down with `--level scenes --start {} --end {}`",
                     group.len(),
@@ -973,6 +1082,68 @@ pub fn compact_silence_spans(spans: &[[f64; 2]]) -> Vec<[f64; 2]> {
     ranked.truncate(10);
     ranked.sort_by_key(|(i, _)| *i);
     ranked.into_iter().map(|(i, _)| merged[i]).collect()
+}
+
+/// Computes circular hue drift across a long-take slice's border HSV averages.
+fn compute_hue_drift(slice: &[FrameDeltaSample]) -> Option<String> {
+    let hues: Vec<(f64, f64)> = slice
+        .iter()
+        .filter_map(|s| match (s.visual.bg_hue_deg, s.visual.bg_sat) {
+            (Some(h), Some(sat)) if sat >= 0.20 => Some((h, sat)),
+            _ => None,
+        })
+        .collect();
+    if hues.len() < 4 {
+        return None;
+    }
+    let k = (hues.len() / 4).clamp(1, 3);
+    let mean_hue = |pts: &[(f64, f64)]| -> f64 {
+        let mut c = 0.0f64;
+        let mut s = 0.0f64;
+        for &(h, _) in pts {
+            let rad = h.to_radians();
+            c += rad.cos();
+            s += rad.sin();
+        }
+        let mut deg = s.atan2(c).to_degrees();
+        if deg < 0.0 {
+            deg += 360.0;
+        }
+        deg
+    };
+    let h0 = mean_hue(&hues[..k]);
+    let h1 = mean_hue(&hues[hues.len() - k..]);
+    let mut delta = h1 - h0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    } else if delta < -180.0 {
+        delta += 360.0;
+    }
+    if delta.abs() < 18.0 {
+        return None;
+    }
+    let name = |deg: f64| -> &'static str {
+        let d = ((deg % 360.0) + 360.0) % 360.0;
+        if !(20.0..340.0).contains(&d) {
+            "red"
+        } else if d < 42.0 {
+            "amber"
+        } else if d < 72.0 {
+            "yellow"
+        } else if d < 160.0 {
+            "green"
+        } else if d < 200.0 {
+            "teal"
+        } else if d < 265.0 {
+            "blue"
+        } else {
+            "purple"
+        }
+    };
+    let n0 = name(h0);
+    let n1 = name(h1);
+    let sign = if delta >= 0.0 { "+" } else { "" };
+    Some(format!("{n0}->{n1} ({sign}{:.0}°)", delta))
 }
 
 /// Computes the tight union bounding box of two normalized `[x, y, w, h]` ROIs.
@@ -1047,7 +1218,22 @@ mod tests {
         let proj = project_index(&cached, &cfg, true).unwrap();
         assert!(proj.meta.auto_downgraded);
         assert_ne!(proj.meta.level, IndexLevel::Events);
-        assert!(proj.meta.drill_down_hint.is_some());
+        let hint = proj.meta.drill_down_hint.unwrap();
+        assert!(
+            hint.contains("tokens > max_tokens 900"),
+            "unexpected hint: {hint}"
+        );
+        // Must report pre-downgrade token estimate (> 900), never the post-downgrade count.
+        let reported_num: usize = hint
+            .split("~")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect("expected token number in hint");
+        assert!(
+            reported_num > 900,
+            "expected pre-downgrade tokens > 900, got {reported_num}"
+        );
 
         // Time windowing works cleanly.
         cfg.start_sec = Some(100.0);
@@ -1060,5 +1246,52 @@ mod tests {
                 .iter()
                 .all(|e| e.end >= 100.0 && e.start <= 140.0)
         );
+    }
+
+    #[test]
+    fn hue_drift_and_profile_detection_behave_cleanly() {
+        let mut samples = Vec::new();
+        for i in 0..40 {
+            let frac = i as f64 / 39.0;
+            let hue = 2.0 + frac * 43.0; // red -> amber/yellow
+            samples.push(FrameDeltaSample {
+                timestamp: i as f64 * 0.5,
+                motion_score: 0.015,
+                peak_tile_score: 0.85,
+                hist_distance: 0.02,
+                active_tile_fraction: 0.12,
+                pattern: ChangePattern::LocalEdit,
+                changed_roi: Some([0.2, 0.2, 0.4, 0.4]),
+                is_scene_cut: false,
+                visual: crate::delta::FrameVisualDigest {
+                    brightness_style: "mid/textured".into(),
+                    colors: vec!["amber".into()],
+                    grid: "   /   /   ".into(),
+                    hist_vec: vec![1.0],
+                    bg_hue_deg: Some(hue),
+                    bg_sat: Some(0.7),
+                },
+            });
+        }
+        let drift = compute_hue_drift(&samples).expect("expected hue drift");
+        assert!(drift.starts_with("red->"), "got {drift}");
+        assert!(
+            drift.contains("yellow") || drift.contains("amber"),
+            "got {drift}"
+        );
+
+        let delta = DeltaAnalysis {
+            samples,
+            total_frames: 40,
+            sample_fps: 2.0,
+        };
+        // High peak-tile static-majority camera with speech audio should stay "screen", not "talking".
+        let prof = resolve_effective_profile(
+            VideoProfilePreset::Auto,
+            &delta,
+            20.0,
+            Some(AudioTag::Speech),
+        );
+        assert_eq!(prof, "screen");
     }
 }

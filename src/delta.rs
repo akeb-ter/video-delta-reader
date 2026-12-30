@@ -32,6 +32,8 @@ pub struct FrameVisualDigest {
     pub colors: Vec<String>,
     pub grid: String,
     pub hist_vec: Vec<f64>,
+    pub bg_hue_deg: Option<f64>,
+    pub bg_sat: Option<f64>,
 }
 
 /// Per-sampled-frame delta telemetry.
@@ -194,7 +196,17 @@ impl DeltaAnalyzer {
             )
         };
 
-        let is_scene_cut = hist_distance >= self.profile.scene_cut_hist_threshold;
+        let mut is_scene_cut = hist_distance >= self.profile.scene_cut_hist_threshold;
+        let mut split_cut_roi = None;
+        if !is_scene_cut {
+            if let Some(half) = tile_stats.split_cut_half {
+                let half_hist_d = compute_half_hist_l1(&self.prev_raw, raw_gray, w, h, half);
+                if half_hist_d >= 0.35 {
+                    is_scene_cut = true;
+                    split_cut_roi = Some(half.roi());
+                }
+            }
+        }
         let pattern = if is_scene_cut {
             ChangePattern::FullCut
         } else if tile_stats.active_tile_fraction >= 0.35
@@ -214,7 +226,9 @@ impl DeltaAnalyzer {
             ChangePattern::Static
         };
 
-        let changed_roi = if is_scene_cut || matches!(pattern, ChangePattern::FullCut) {
+        let changed_roi = if let Some(roi) = split_cut_roi {
+            tile_stats.changed_roi.or(Some(roi))
+        } else if is_scene_cut || matches!(pattern, ChangePattern::FullCut) {
             Some([0.0, 0.0, 1.0, 1.0])
         } else {
             tile_stats.changed_roi
@@ -254,12 +268,32 @@ impl DeltaAnalyzer {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SplitHalf {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl SplitHalf {
+    fn roi(self) -> [f64; 4] {
+        match self {
+            Self::Top => [0.0, 0.0, 1.0, 0.5],
+            Self::Bottom => [0.0, 0.5, 1.0, 0.5],
+            Self::Left => [0.0, 0.0, 0.5, 1.0],
+            Self::Right => [0.5, 0.0, 0.5, 1.0],
+        }
+    }
+}
+
 struct TileStats {
     motion_score: f64,
     peak_tile_score: f64,
     active_tiles: usize,
     active_tile_fraction: f64,
     changed_roi: Option<[f64; 4]>,
+    split_cut_half: Option<SplitHalf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,6 +376,59 @@ fn analyze_tiles_channels(
     let motion_score = (total_diff_sum as f64 / total_pixels as f64) / 255.0;
     let active_tile_fraction = active_tiles as f64 / total_tiles as f64;
 
+    // Detect split-screen / PiP cuts where one half flips sharply while the opposite half stays static.
+    // On odd grids (e.g., 16x9), skip the straddling center boundary strip so a 50% split doesn't bleed into both halves.
+    let split_cut_half = if rows >= 2 && cols >= 2 {
+        let top_end = rows / 2;
+        let bot_start = rows.div_ceil(2);
+        let left_end = cols / 2;
+        let right_start = cols.div_ceil(2);
+        let mut top_a = 0usize;
+        let mut top_n = 0usize;
+        let mut bot_a = 0usize;
+        let mut bot_n = 0usize;
+        let mut left_a = 0usize;
+        let mut left_n = 0usize;
+        let mut right_a = 0usize;
+        let mut right_n = 0usize;
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let on = grid[ty * cols + tx];
+                if ty < top_end {
+                    top_n += 1;
+                    top_a += usize::from(on);
+                } else if ty >= bot_start {
+                    bot_n += 1;
+                    bot_a += usize::from(on);
+                }
+                if tx < left_end {
+                    left_n += 1;
+                    left_a += usize::from(on);
+                } else if tx >= right_start {
+                    right_n += 1;
+                    right_a += usize::from(on);
+                }
+            }
+        }
+        let tf = top_a as f64 / top_n.max(1) as f64;
+        let bf = bot_a as f64 / bot_n.max(1) as f64;
+        let lf = left_a as f64 / left_n.max(1) as f64;
+        let rf = right_a as f64 / right_n.max(1) as f64;
+        if tf >= 0.72 && bf <= 0.15 {
+            Some(SplitHalf::Top)
+        } else if bf >= 0.72 && tf <= 0.15 {
+            Some(SplitHalf::Bottom)
+        } else if lf >= 0.72 && rf <= 0.15 {
+            Some(SplitHalf::Left)
+        } else if rf >= 0.72 && lf <= 0.15 {
+            Some(SplitHalf::Right)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let changed_roi = if kept_roi {
         let rx = (min_tx * tile_w) as f64 / w as f64;
         let ry = (min_ty * tile_h) as f64 / h as f64;
@@ -371,7 +458,45 @@ fn analyze_tiles_channels(
         active_tiles,
         active_tile_fraction,
         changed_roi,
+        split_cut_half,
     }
+}
+
+fn compute_half_hist_l1(
+    prev_gray: &[u8],
+    curr_gray: &[u8],
+    w: usize,
+    h: usize,
+    half: SplitHalf,
+) -> f64 {
+    if w == 0 || h == 0 || prev_gray.len() < w * h || curr_gray.len() < w * h {
+        return 0.0;
+    }
+    let (x0, x1, y0, y1) = match half {
+        SplitHalf::Top => (0, w, 0, h / 2),
+        SplitHalf::Bottom => (0, w, h / 2, h),
+        SplitHalf::Left => (0, w / 2, 0, h),
+        SplitHalf::Right => (w / 2, w, 0, h),
+    };
+    let mut h0 = [0u32; 32];
+    let mut h1 = [0u32; 32];
+    let mut n = 0u32;
+    for y in y0..y1 {
+        let off = y * w;
+        for x in x0..x1 {
+            h0[(prev_gray[off + x] >> 3) as usize] += 1;
+            h1[(curr_gray[off + x] >> 3) as usize] += 1;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let inv = 1.0 / f64::from(n);
+    h0.iter()
+        .zip(h1.iter())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() * inv)
+        .sum()
 }
 
 /// Drops isolated peripheral single-tile cursor jitter unless it is the sole active cluster
@@ -515,13 +640,72 @@ fn build_frame_visual_digest(
 
     let grid = spatial_grid_3x3(gray, w, h);
     let colors = rgb.map(top_color_swatches).unwrap_or_default();
+    let (bg_hue_deg, bg_sat) = rgb
+        .map(|r| compute_border_hsv(r, w, h))
+        .unwrap_or((None, None));
 
     FrameVisualDigest {
         brightness_style: format!("{brightness}/{style}"),
         colors,
         grid,
         hist_vec,
+        bg_hue_deg,
+        bg_sat,
     }
+}
+
+fn compute_border_hsv(rgb: &[u8], w: usize, h: usize) -> (Option<f64>, Option<f64>) {
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 {
+        return (None, None);
+    }
+    let top_band = (h / 5).max(1);
+    let side_band = (w / 10).max(1);
+    let mut cos_sum = 0.0f64;
+    let mut sin_sum = 0.0f64;
+    let mut sat_sum = 0.0f64;
+    let mut chroma_cnt = 0usize;
+    let mut total_cnt = 0usize;
+
+    for y in 0..h {
+        for x in 0..w {
+            if y >= top_band && x >= side_band && x + side_band < w {
+                continue;
+            }
+            let off = (y * w + x) * 3;
+            let r = f64::from(rgb[off]) / 255.0;
+            let g = f64::from(rgb[off + 1]) / 255.0;
+            let b = f64::from(rgb[off + 2]) / 255.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let delta = max_c - min_c;
+            let sat = if max_c > 1e-6 { delta / max_c } else { 0.0 };
+            total_cnt += 1;
+            if sat >= 0.18 && max_c >= 0.15 && delta > 1e-6 {
+                let mut hue_h = if (max_c - r).abs() < 1e-9 {
+                    (g - b) / delta + if g < b { 6.0 } else { 0.0 }
+                } else if (max_c - g).abs() < 1e-9 {
+                    (b - r) / delta + 2.0
+                } else {
+                    (r - g) / delta + 4.0
+                };
+                hue_h *= std::f64::consts::FRAC_PI_3;
+                cos_sum += hue_h.cos();
+                sin_sum += hue_h.sin();
+                sat_sum += sat;
+                chroma_cnt += 1;
+            }
+        }
+    }
+
+    if total_cnt == 0 || chroma_cnt * 4 < total_cnt {
+        return (None, None);
+    }
+    let mut deg = sin_sum.atan2(cos_sum).to_degrees();
+    if deg < 0.0 {
+        deg += 360.0;
+    }
+    let mean_sat = sat_sum / chroma_cnt as f64;
+    (Some(round4(deg)), Some(round4(mean_sat)))
 }
 
 fn spatial_grid_3x3(gray: &[u8], w: usize, h: usize) -> String {

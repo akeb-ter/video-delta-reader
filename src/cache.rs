@@ -112,6 +112,12 @@ pub fn compute_index_cache_key(file_fp: &str, cfg: &IndexConfig) -> Result<Strin
     hasher.update(b"tprobe:");
     hasher.update(cfg.temporal_probe.as_str().as_bytes());
     hasher.update(&cfg.temporal_window_sec.to_bits().to_le_bytes());
+    if let Some(roi) = cfg.roi {
+        hasher.update(b"roi:");
+        for v in [roi.x, roi.y, roi.w, roi.h] {
+            hasher.update(&v.to_bits().to_le_bytes());
+        }
+    }
     let profile_bytes = serde_json::to_vec(&cfg.profile)?;
     hasher.update(&profile_bytes);
     Ok(hasher.finalize().to_hex().to_string())

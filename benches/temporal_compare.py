@@ -112,6 +112,66 @@ def generate_synthetics(ffmpeg: str, work_dir: Path) -> list[dict]:
     _encode_gray_frames(ffmpeg, w, h, 30, [bytes(sbuf)] * 30, p5)
     specs.append({"name": "syn_stereogram", "input": str(p5), "expect_signal": False, "expected_reveal": "stereogram"})
 
+    # 6. Kinetic RDK scroll + decoy static trails overlay (simulates MixFont Ghost Font illusion)
+    rw, rh = 640, 360
+    tex_bg = bytearray(_rand_byte(i + 17) for i in range(rw * rh))
+    tex_fg = bytearray(_rand_byte(i + 99991) for i in range(rw * rh))
+    frames = []
+    for t in range(30):
+        buf = bytearray(rw * rh)
+        sy_bg = t * 4
+        sy_fg = -t * 4
+        for y in range(rh):
+            rb = ((y + sy_bg) % rh) * rw
+            rf = ((y + sy_fg) % rh) * rw
+            in_y_fg = 130 <= y < 230
+            in_y_decoy = 36 <= y < 92
+            for x in range(rw):
+                if in_y_fg and 180 <= x < 460:
+                    v = tex_fg[rf + x]
+                else:
+                    v = tex_bg[rb + x]
+                if in_y_decoy and 120 <= x < 520 and v > 105:
+                    v = 105
+                buf[y * rw + x] = v
+        frames.append(bytes(buf))
+    p6 = work_dir / "syn_rdk_scroll_decoy.mp4"
+    _encode_gray_frames(ffmpeg, rw, rh, 30, frames, p6)
+    specs.append({"name": "syn_rdk_scroll_decoy", "input": str(p6), "expect_signal": True, "expected_reveal": "layers"})
+
+    # 7. Horizontal kinetic RDK scroll (dx=+5)
+    frames = []
+    for t in range(24):
+        buf = bytearray(w * h)
+        sx_bg = t * 5
+        sx_fg = -t * 5
+        for y in range(h):
+            in_y = 60 <= y < 132
+            for x in range(w):
+                if in_y and 64 <= x < 192:
+                    buf[y * w + x] = tex_fg[y * rw + ((x + sx_fg) % w)]
+                else:
+                    buf[y * w + x] = tex_bg[y * rw + ((x + sx_bg) % w)]
+        frames.append(bytes(buf))
+    p7 = work_dir / "syn_rdk_horizontal.mp4"
+    _encode_gray_frames(ffmpeg, w, h, 30, frames, p7)
+    specs.append({"name": "syn_rdk_horizontal", "input": str(p7), "expect_signal": True, "expected_reveal": "bg_comp"})
+
+    # 8. Multi-speed 2-layer foreground scene
+    frames = []
+    for t in range(24):
+        buf = bytearray(tex_bg[: w * h])
+        for y in range(32, 84):
+            for x in range(32, 112):
+                buf[y * w + x] = tex_bg[y * rw + ((x + t * 5) % w)]
+        for y in range(110, 168):
+            for x in range(120, 224):
+                buf[y * w + x] = tex_bg[((y - t * 5) % h) * rw + x]
+        frames.append(bytes(buf))
+    p8 = work_dir / "syn_multi_speed_layers.mp4"
+    _encode_gray_frames(ffmpeg, w, h, 30, frames, p8)
+    specs.append({"name": "syn_multi_speed_layers", "input": str(p8), "expect_signal": True, "expected_reveal": "layers"})
+
     return specs
 
 
@@ -129,7 +189,7 @@ def run_vdr_index(vdr_bin: str, inp: str, probe: str, cache_dir: Path, extra_fla
     return json.loads(proc.stdout), dt
 
 
-def run_vdr_reveal(vdr_bin: str, inp: str, mode: str, ts: float, cache_dir: Path) -> dict:
+def run_vdr_reveal(vdr_bin: str, inp: str, mode: str, ts: float, cache_dir: Path) -> tuple[dict, float]:
     cmd = [
         vdr_bin, "inspect", inp,
         "--time", f"{ts:.3f}",
@@ -137,8 +197,10 @@ def run_vdr_reveal(vdr_bin: str, inp: str, mode: str, ts: float, cache_dir: Path
         "--format", "json",
         "--cache-dir", str(cache_dir),
     ]
+    t0 = time.perf_counter()
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return json.loads(proc.stdout)
+    dt = time.perf_counter() - t0
+    return json.loads(proc.stdout), dt
 
 
 def main() -> int:
@@ -184,12 +246,13 @@ def main() -> int:
                     "kinds": sorted({s["kind"] for s in sigs}),
                     "ocr": ocrs[0] if ocrs else "",
                 }
-            auto_rev = run_vdr_reveal(args.vdr_bin, item["input"], "auto", 0.2, cache_dir)
+            auto_rev, rev_dt = run_vdr_reveal(args.vdr_bin, item["input"], "auto", 0.2, cache_dir)
             row["reveal_auto_picked"] = auto_rev.get("reveal_mode_used")
+            row["reveal_sec"] = round(rev_dt, 3)
             row["reveal_scores"] = auto_rev.get("reveal_scores")
             rows.append(row)
 
-        print("| Target | Profile | Off (s / tok) | Auto (s / tok / sig) | On (s / tok / sig) | Expect Sig | Auto Reveal |")
+        print("| Target | Profile | Off (s / tok) | Auto (s / tok / sig) | On (s / tok / sig) | Expect Sig | Auto Reveal (s) |")
         print("|---|---|---|---|---|---|---|")
         for r in rows:
             o, a, n = r["off"], r["auto"], r["on"]
@@ -197,7 +260,7 @@ def main() -> int:
             auto_s = f"{a['sec']}s / {a['tokens']} / {a['signals']} ({a['probed']}w)"
             on_s = f"{n['sec']}s / {n['tokens']} / {n['signals']} ({n['probed']}w)"
             exp = "any" if r["expect_signal"] is None else ("yes" if r["expect_signal"] else "no")
-            print(f"| `{r['name']}` | {o['scenes']} sc | {off_s} | {auto_s} | {on_s} | {exp} | `{r['reveal_auto_picked']}` |")
+            print(f"| `{r['name']}` | {o['scenes']} sc | {off_s} | {auto_s} | {on_s} | {exp} | `{r['reveal_auto_picked']}` ({r['reveal_sec']}s) |")
 
         print("\n### Detailed Signals & OCR Check")
         print(json.dumps(rows, indent=2))

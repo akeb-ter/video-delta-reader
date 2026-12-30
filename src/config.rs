@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VdrError};
 
 /// Current JSON Event Stream schema version.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Default resolution caps for `vdr inspect`.
 pub const DEFAULT_FULL_FRAME_MAX_DIM: u32 = 1280;
@@ -135,7 +135,13 @@ pub enum RevealMode {
     Contrast,
     /// Side-by-side R / G / B channel separation.
     RgbSplit,
-    /// Labeled diagnostic grid (normal, diff, mean, std, trails, squint).
+    /// Per-pair global motion-compensated residual mask (multi-pair accumulated + cleaned).
+    BgComp,
+    /// Dense tiled optical-flow velocity field visualization.
+    Flow,
+    /// Multi-layer decomposition sheet (normal, bg_comp, distinct motion clusters, trails).
+    Layers,
+    /// Labeled diagnostic grid (normal, diff, bg_comp, mean, std, trails, squint, flow).
     Sheet,
 }
 
@@ -152,6 +158,9 @@ impl RevealMode {
             Self::Stereogram => "stereogram",
             Self::Contrast => "contrast",
             Self::RgbSplit => "rgb_split",
+            Self::BgComp => "bg_comp",
+            Self::Flow => "flow",
+            Self::Layers => "layers",
             Self::Sheet => "sheet",
         }
     }
@@ -370,6 +379,7 @@ pub struct IndexConfig {
     pub sample_fps: f64,
     pub detail: DetailMode,
     pub profile_preset: VideoProfilePreset,
+    pub roi: Option<NormalizedRoi>,
     pub level: IndexLevel,
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
@@ -396,6 +406,7 @@ impl Default for IndexConfig {
             sample_fps: 2.0,
             detail: DetailMode::Standard,
             profile_preset: VideoProfilePreset::Auto,
+            roi: None,
             level: IndexLevel::Scenes,
             start_sec: None,
             end_sec: None,
@@ -426,6 +437,7 @@ pub struct InspectConfig {
     pub roi: Option<NormalizedRoi>,
     pub rois: Vec<NormalizedRoi>,
     pub roi_px: Option<PixelRect>,
+    pub roi_from_event: Option<usize>,
     pub collage: bool,
     pub auto_storyboard: bool,
     pub whole_video: bool,
@@ -454,6 +466,7 @@ impl Default for InspectConfig {
             roi: None,
             rois: Vec::new(),
             roi_px: None,
+            roi_from_event: None,
             collage: false,
             auto_storyboard: false,
             whole_video: false,

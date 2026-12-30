@@ -347,3 +347,218 @@ fn end_to_end_flicker_probe_and_reveal_diff() {
     assert_eq!(sheet_out.reveal_mode_used.as_deref(), Some("sheet"));
     assert!(sheet_png.is_file());
 }
+
+fn create_synthetic_kinetic_decoy_video(out_path: &Path) -> bool {
+    let Some(ffmpeg) = find_on_path("ffmpeg") else {
+        return false;
+    };
+    let w = 256usize;
+    let h = 256usize;
+    let mut child = match Command::new(ffmpeg)
+        .args([
+            "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "256x256", "-r", "30",
+            "-i", "pipe:0", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
+        ])
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut tex_bg = vec![0u8; w * h];
+        let mut tex_fg = vec![0u8; w * h];
+        for i in 0..(w * h) {
+            tex_bg[i] = pseudo_noise(i as u64 + 13);
+            tex_fg[i] = pseudo_noise(i as u64 + 77777);
+        }
+        let mut frame = vec![0u8; w * h];
+        for t in 0..30isize {
+            let sy_bg = t * 4;
+            let sy_fg = -t * 4;
+            for y in 0..h {
+                for x in 0..w {
+                    let in_kinetic_fg = (96..168).contains(&y) && (56..200).contains(&x);
+                    let in_decoy_bar = (24..56).contains(&y) && (40..216).contains(&x);
+                    let mut val = if in_kinetic_fg {
+                        let yy = (y as isize + sy_fg).rem_euclid(h as isize) as usize;
+                        tex_fg[yy * w + x]
+                    } else {
+                        let yy = (y as isize + sy_bg).rem_euclid(h as isize) as usize;
+                        tex_bg[yy * w + x]
+                    };
+                    if in_decoy_bar && val > 110 {
+                        val = 110;
+                    }
+                    frame[y * w + x] = val;
+                }
+            }
+            if stdin.write_all(&frame).is_err() {
+                return false;
+            }
+        }
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+#[test]
+fn end_to_end_kinetic_rdk_decoy_and_eof_stepback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let video_path = tmp.path().join("kinetic_decoy.mp4");
+    if !create_synthetic_kinetic_decoy_video(&video_path) {
+        eprintln!("skipping kinetic e2e test because ffmpeg is unavailable");
+        return;
+    }
+
+    let video_str = video_path.to_str().unwrap();
+    let cache_dir = tmp.path().join("cache");
+
+    let res = index_video(
+        video_str,
+        &IndexConfig {
+            no_audio: true,
+            no_subs: true,
+            temporal_probe: TemporalProbeMode::Auto,
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.schema_version, 7);
+
+    let ev = res
+        .events
+        .iter()
+        .find(|e| e.temporal.is_some())
+        .expect("expected kinetic temporal signal");
+    let sig = ev.temporal.as_ref().unwrap();
+    assert!(
+        sig.kind == "kinetic_scroll" || sig.kind == "multi_layer_motion",
+        "unexpected kind: {}",
+        sig.kind
+    );
+    assert!(
+        sig.motion_dy.unwrap_or(0.0).abs() >= 2.5,
+        "expected |dy| around 4, got {:?}",
+        sig.motion_dy
+    );
+    assert!(!ev.signals.is_empty());
+
+    let bg_png = tmp.path().join("bg_comp.png");
+    let bg_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            time_sec: 0.2,
+            reveal: Some(RevealMode::BgComp),
+            out_path: Some(bg_png.clone()),
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bg_out.reveal_mode_used.as_deref(), Some("bg_comp"));
+    assert!(bg_png.is_file());
+
+    // EOF step-back: requesting near t=0.98 on a 1.0s clip should still decode >= 3 frames & succeed.
+    let eof_png = tmp.path().join("eof_auto.png");
+    let eof_out = inspect_frame(
+        video_str,
+        &InspectConfig {
+            time_sec: 0.98,
+            reveal: Some(RevealMode::Auto),
+            out_path: Some(eof_png.clone()),
+            cache_dir: Some(cache_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        eof_out.reveal_mode_used.as_deref(),
+        Some("bg_comp") | Some("layers")
+    ));
+    assert!(eof_png.is_file());
+}
+
+#[test]
+fn portrait_collage_caps_height_and_roi_from_event_works() {
+    // 6 portrait 608x1080 tiles should pack <= 768px tall (1 Gemini vertical tile = 774 tok vs 1548).
+    let port = image::DynamicImage::new_rgb8(608, 1080);
+    let tiles: Vec<(f64, image::DynamicImage)> =
+        (0..6).map(|i| (i as f64 * 2.0, port.clone())).collect();
+    let png = video_delta_reader::ffmpeg::pack_collage_png(&tiles, 1568).unwrap();
+    assert!(
+        png.height <= 768 && png.width <= 1568,
+        "expected portrait collage <= 1568x768, got {}x{}",
+        png.width,
+        png.height
+    );
+
+    // Split-screen active-quadrant cut unit test on 320x180 grayscale frames:
+    // Flip 20% of top-half pixels across every top tile -> global hist L1 = 0.20 (< 0.35),
+    // but top-half hist L1 = 0.40 (>= 0.35) with 100% top tiles active & 0% bottom tiles active.
+    let mut analyzer = video_delta_reader::delta::DeltaAnalyzer::new(
+        video_delta_reader::config::DeltaProfile::default(),
+        video_delta_reader::config::DetailMode::Standard,
+        2.0,
+    );
+    let f0 = vec![30u8; 320 * 180];
+    let mut f1 = f0.clone();
+    for y in 0..90 {
+        for x in 0..320 {
+            if (x + y) % 5 == 0 {
+                f1[y * 320 + x] = 225;
+            }
+        }
+    }
+    analyzer.push_frame(&f0);
+    analyzer.push_frame(&f1);
+    let delta = analyzer.finish();
+    assert!(
+        delta.samples[1].is_scene_cut,
+        "expected split-screen top half flip to trigger scene cut"
+    );
+    let roi = delta.samples[1].changed_roi.expect("expected ROI");
+    assert!(
+        roi[1] < 0.05 && roi[3] <= 0.60,
+        "expected top-half ROI, got {roi:?}"
+    );
+
+    // E2E --roi-from-event: verify inspecting event 2 from a synthetic coding clip succeeds.
+    let tmp = tempfile::tempdir().unwrap();
+    let video_path = tmp.path().join("roi_event.mp4");
+    if create_synthetic_coding_video(&video_path) {
+        let video_str = video_path.to_str().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let idx = index_video(
+            video_str,
+            &IndexConfig {
+                no_audio: true,
+                no_subs: true,
+                level: IndexLevel::Events,
+                cache_dir: Some(cache_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target_ev = idx
+            .events
+            .iter()
+            .find(|e| (e.start - 4.0).abs() <= 1.0 && e.changed_roi.is_some())
+            .expect("expected event near t=4s");
+        let out_png = tmp.path().join("roi_ev.png");
+        let insp = inspect_frame(
+            video_str,
+            &InspectConfig {
+                roi_from_event: Some(target_ev.id),
+                out_path: Some(out_png.clone()),
+                cache_dir: Some(cache_dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out_png.is_file());
+        assert!(insp.roi_px.is_some());
+    }
+}

@@ -17,6 +17,7 @@ use crate::ffmpeg::{
     ToolPaths, VideoMeta, decode_single_frame_image, encode_capped_png, extract_single_frame_png,
     pack_collage_png, pack_labeled_collage_png, probe_video,
 };
+use crate::motion::LayerMeta;
 use crate::source::resolve_source_with_options;
 use crate::temporal::run_reveal_transform;
 use crate::timeline::{CachedIndex, TimelineEvent};
@@ -61,6 +62,8 @@ pub struct InspectOutput {
     pub reveal_mode_used: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reveal_scores: Option<BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<LayerMeta>>,
     pub max_dim_applied: u32,
     pub output_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +82,19 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
     let meta = probe_video(&tools, &source.local_path)?;
     let file_fp = fast_file_fingerprint(&source.local_path)?;
 
+    let (resolved_time_sec, resolved_event_roi) = if let Some(ev_id) = cfg.roi_from_event {
+        let (ev_ts, ev_roi) =
+            resolve_event_roi_and_ts(input, &cache_dir, &file_fp, cfg, meta.duration_sec, ev_id)?;
+        let ts = if cfg.times_sec.is_empty() && cfg.time_sec == 0.0 {
+            ev_ts
+        } else {
+            cfg.time_sec
+        };
+        (ts, Some(ev_roi))
+    } else {
+        (cfg.time_sec, None)
+    };
+
     if cfg.whole_video {
         return inspect_whole_video(
             input,
@@ -94,6 +110,13 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
     }
 
     if let Some(reveal_mode) = cfg.reveal {
+        let mut eff_cfg = cfg.clone();
+        if eff_cfg.roi.is_none() && eff_cfg.roi_px.is_none() {
+            eff_cfg.roi = resolved_event_roi;
+        }
+        if eff_cfg.time_sec == 0.0 {
+            eff_cfg.time_sec = resolved_time_sec;
+        }
         return inspect_reveal(
             &source.display_name,
             &source.source_id,
@@ -103,7 +126,7 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
             &cache_dir,
             &file_fp,
             reveal_mode,
-            cfg,
+            &eff_cfg,
         );
     }
 
@@ -116,7 +139,10 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         let rs = picked.into_iter().map(|(_, r)| r).collect();
         (ts, rs)
     } else if cfg.times_sec.is_empty() {
-        (vec![cfg.time_sec], vec![cfg.roi])
+        (
+            vec![resolved_time_sec],
+            vec![cfg.roi.or(resolved_event_roi)],
+        )
     } else {
         (cfg.times_sec.clone(), Vec::new())
     };
@@ -181,7 +207,12 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         (png, None, Some(items_meta), out_fallback, cap, times[0])
     } else {
         let ts = times[0];
-        let roi_px = resolve_effective_roi(cfg, meta.width, meta.height)?;
+        let mut roi_px = resolve_effective_roi(cfg, meta.width, meta.height)?;
+        if roi_px.is_none()
+            && let Some(ev_roi) = resolved_event_roi
+        {
+            roi_px = Some(ev_roi.to_pixel_rect(meta.width, meta.height)?);
+        }
         let max_dim = cfg.max_dim.unwrap_or(if roi_px.is_some() {
             DEFAULT_ROI_MAX_DIM
         } else {
@@ -234,6 +265,7 @@ pub fn inspect_frame(input: &str, cfg: &InspectConfig) -> Result<InspectOutput> 
         skipped_repeats: None,
         reveal_mode_used: None,
         reveal_scores: None,
+        layers: None,
         max_dim_applied: max_dim,
         output_path: out_path.display().to_string(),
         base64_png,
@@ -334,6 +366,7 @@ fn inspect_reveal(
         skipped_repeats: None,
         reveal_mode_used: Some(rendered.mode_used),
         reveal_scores: rendered.scores,
+        layers: rendered.layers,
         max_dim_applied: max_dim,
         output_path: out_path.display().to_string(),
         base64_png,
@@ -488,6 +521,7 @@ fn inspect_whole_video(
         skipped_repeats: Some(skipped_repeats),
         reveal_mode_used: None,
         reveal_scores: None,
+        layers: None,
         max_dim_applied: cap,
         output_path: primary.output_path,
         base64_png: first_base64,
@@ -516,6 +550,9 @@ fn build_whole_targets_with_reveals(
         targets.push(WholeTarget::Normal(sc.suggested_ts));
         if let Some(sig) = &sc.temporal {
             let mode = match sig.recommended_mode.as_str() {
+                "bg_comp" => RevealMode::BgComp,
+                "flow" => RevealMode::Flow,
+                "layers" => RevealMode::Layers,
                 "trails" => RevealMode::Trails,
                 "std" => RevealMode::Std,
                 _ => RevealMode::Diff,
@@ -539,15 +576,16 @@ fn build_whole_targets_with_reveals(
     (targets, skipped_repeats)
 }
 
-fn load_or_build_scenes(
+fn load_or_build_index(
     input: &str,
     cache_dir: &Path,
     file_fp: &str,
     cfg: &InspectConfig,
     fallback_dur: f64,
-) -> Result<(Vec<TimelineEvent>, f64)> {
+) -> Result<(CachedIndex, f64)> {
     if let Some(cached) = read_latest_cached_index::<CachedIndex>(cache_dir, file_fp)? {
-        return Ok((cached.scenes, cached.duration_sec.max(fallback_dur)));
+        let dur = cached.duration_sec.max(fallback_dur);
+        return Ok((cached, dur));
     }
     let idx_cfg = IndexConfig {
         level: IndexLevel::Scenes,
@@ -558,7 +596,60 @@ fn load_or_build_scenes(
         ..Default::default()
     };
     let index = crate::index_video(input, &idx_cfg)?;
-    Ok((index.events, index.meta.duration_sec.max(fallback_dur)))
+    let cached = read_latest_cached_index::<CachedIndex>(cache_dir, file_fp)?
+        .ok_or_else(|| VdrError::Cache("failed to locate index after build".into()))?;
+    let dur = cached
+        .duration_sec
+        .max(fallback_dur)
+        .max(index.meta.duration_sec);
+    Ok((cached, dur))
+}
+
+fn load_or_build_scenes(
+    input: &str,
+    cache_dir: &Path,
+    file_fp: &str,
+    cfg: &InspectConfig,
+    fallback_dur: f64,
+) -> Result<(Vec<TimelineEvent>, f64)> {
+    let (cached, dur) = load_or_build_index(input, cache_dir, file_fp, cfg, fallback_dur)?;
+    Ok((cached.scenes, dur))
+}
+
+fn resolve_event_roi_and_ts(
+    input: &str,
+    cache_dir: &Path,
+    file_fp: &str,
+    cfg: &InspectConfig,
+    fallback_dur: f64,
+    event_id: usize,
+) -> Result<(f64, NormalizedRoi)> {
+    let (cached, _) = load_or_build_index(input, cache_dir, file_fp, cfg, fallback_dur)?;
+    let found = cached
+        .scenes
+        .iter()
+        .chain(cached.events.iter())
+        .chain(cached.chapters.iter())
+        .find(|e| e.id == event_id)
+        .ok_or_else(|| {
+            VdrError::InvalidInput(format!(
+                "event id {event_id} not found in cached scenes/events/chapters"
+            ))
+        })?;
+    let arr = found.changed_roi.ok_or_else(|| {
+        VdrError::InvalidInput(format!(
+            "event id {event_id} has no `changed_roi` (static/empty)"
+        ))
+    })?;
+    Ok((
+        found.suggested_ts,
+        NormalizedRoi {
+            x: arr[0],
+            y: arr[1],
+            w: arr[2],
+            h: arr[3],
+        },
+    ))
 }
 
 /// Builds complete non-redundant timestamps covering every unique scene (plus exit frames for slow evolving scenes).

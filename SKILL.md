@@ -32,6 +32,7 @@ vdr index "<video_path_or_url>"
 - **Default (`--profile auto`)**: Automatically adapts across screen recordings, talking heads, fast-cut action/cinema, and vertical `9:16` Shorts/Reels. Override with `--profile screen|talking|action`.
 - **Temporal/Flicker Probe (`--temporal-probe auto|off|on`)**: Defaults to `auto`, probing short native-res windows (`--window-sec 1.0`) inside static, textured, or noisy scenes to catch hidden flicker/motion-contrast illusions missed by 2 fps downscaled frames.
 - For subtle IDE syntax/terminal edits, add `--detail edge`.
+- For split-screen / picture-in-picture videos (e.g., an editor preview pane above a timeline), pass `--roi <x,y,w,h>` to scope indexing directly to the video pane (active-quadrant cuts are also auto-detected).
 - For silent coding videos or flicker-hidden text, add `--ocr auto` (runs batched OS OCR on keyframes and revealed temporal crops).
 - For `http(s)://` URLs (like YouTube), `vdr index` automatically fetches and deduplicates subtitles (`--sub-lang auto` tries English then native video language, or pass e.g. `--sub-lang ja,en`; disable with `--no-subs`).
 - If the video is long (1–3 hours) and `meta.auto_downgraded` is `true`, read the `chapters` overview first, then drill into the relevant time window:
@@ -49,9 +50,9 @@ Use the JSON fields to decide **which exact second** and **which screen region**
 - `changed_roi`: Normalized `[x, y, w, h]` (`0.0..1.0`) bounding box of what changed.
 - `change_pattern`: `full_cut`, `scroll`, `local_edit`, `minor`, or `static`.
 - `peak_tile_score` / `motion_score`: High `peak_tile_score` with low `motion_score` signals a localized edit (e.g., terminal output or a few lines of code).
-- `visual`: Pure-visual descriptor computed zero-API from pixel telemetry (`summary` like `"dark/flat_ui"`, top-2 `colors`, `3×3` ASCII `grid`, `repeat_of` shot recurrence ID, and `evolving` long-take flag) — lets you understand scene transitions even with zero audio or text.
-- `temporal`: Optional native-res anomaly detector (`kind`, `roi`, `score`, `recommended_mode`, `mean_abs_diff`) when a scene contains flicker-masked text or localized transient motion invisible in single still frames.
-- `audio_peak_db` / `audio_tag` / `silence_spans` / `transcript` / `ocr_snippet`: Cross-reference speech, music, SFX, or OCR cues when present.
+- `visual`: Pure-visual descriptor computed zero-API from pixel telemetry (`summary` like `"dark/flat_ui"`, top-2 `colors`, `3×3` ASCII `grid`, `repeat_of` shot recurrence ID, `evolving` long-take flag, and `hue_drift` background color-shift note like `"red->amber (+32°)"`) — lets you understand scene transitions even with zero audio or text.
+- `temporal` / `signals[]`: Native-res anomaly & motion-layer descriptors (`kind`, `roi`, `score`, `recommended_mode`, `layer_label`, `motion_dx`, `motion_dy`) when a scene contains kinetic motion-defined text, rotation/zoom camouflage, flicker-masked text, or decoy static `trails`.
+- `audio_peak_db` / `audio_tag` / `silence_spans` / `transcript` / `ocr_snippet`: Cross-reference speech, music, SFX, or layer-tagged OCR (`[bg-comp]`, `[trails]`, `[reveal]`) cues when present.
 
 ### Step 3 — Zoom-On-Demand (Budget: Max 3–5 Frames Per Query)
 
@@ -63,7 +64,8 @@ Inspect only the timestamps that require visual verification (reading code, comp
 vdr inspect "<video>" --whole --format json
 
 # Temporal / optical-illusion reveal (when still frames show static noise, camouflage, faint shapes, or stereograms):
-vdr inspect "<video>" --time <t> --roi <x,y,w,h> --reveal diff --window-sec 1.0 --format json
+vdr inspect "<video>" --time <t> --roi <x,y,w,h> --reveal bg-comp --window-sec 1.0 --format json
+vdr inspect "<video>" --time <t> --reveal layers --format json
 vdr inspect "<video>" --time <t> --reveal auto --format json
 vdr inspect "<video>" --time <t> --reveal sheet --format json
 
@@ -73,11 +75,12 @@ vdr inspect "<video>" --auto --max-tiles 6 --format json
 # Or inspect specific settled ROI crops into one collage:
 vdr inspect "<video>" --times 18.5,42.5,89.0 --rois "0,0.22,0.94,0.33;0.56,0.11,0.38,0.78;0,0.5,1,0.5" --collage --format json
 
-# Or inspect one settled ROI crop:
+# Or inspect one settled ROI crop (or pull `changed_roi` + `suggested_ts` directly by event ID):
 vdr inspect "<video>" --time <suggested_ts> --roi <x,y,w,h> --format json
+vdr inspect "<video>" --roi-from-event <id> --format json
 ```
 
-- **Never stop at a static/random-dot noise frame.** If `event.temporal` is flagged or a frame looks like dense monochrome static/snow, immediately run `vdr inspect --time <t> --roi <roi> --reveal <recommended_mode>` (or `--reveal sheet` to view `normal`, `diff`, `mean`, `std`, `trails`, and `squint` together).
+- **Never stop at a static/random-dot noise frame OR a single decoy tile.** If `event.temporal` / `event.signals` is flagged or a frame looks like dense monochrome static/snow, run `vdr inspect --time <t> --reveal <recommended_mode>` (prefer `--reveal layers` or `--reveal bg-comp` when kinetic motion / scrolling textures exist so decoy `trails` text never masks the moving foreground).
 - **Prefer `--collage` with `--times` and `--rois` when checking multiple moments** — it packs up to 6 labeled native-resolution crops (`t=...s`) into one composite image capped at `1568`px long edge.
 - **Always pass `--roi` / `--rois` when inspecting small text or terminal output.** Full frames are capped at `1280`px to save tokens, whereas ROI crops preserve source detail.
 - Read the resulting PNG at `output_path` using your image/file reader tool.

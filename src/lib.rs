@@ -5,6 +5,7 @@ pub mod delta;
 pub mod error;
 pub mod ffmpeg;
 pub mod inspect;
+pub mod motion;
 pub mod ocr;
 pub mod source;
 pub mod temporal;
@@ -59,18 +60,27 @@ pub fn index_video(input: &str, cfg: &IndexConfig) -> Result<VideoIndexResponse>
 
     let tools = ToolPaths::discover(cfg.ffmpeg_path.as_deref(), cfg.ffprobe_path.as_deref())?;
     let meta = probe_video(&tools, &source.local_path)?;
-    let eff_profile = if meta.width > 0 && meta.height > 0 {
-        DeltaProfile::for_video(meta.width, meta.height, cfg.profile_preset)
+    let index_roi_px = cfg
+        .roi
+        .map(|r| r.to_pixel_rect(meta.width, meta.height))
+        .transpose()?;
+    let (analysis_src_w, analysis_src_h) = match index_roi_px {
+        Some(r) => (r.w, r.h),
+        None => (meta.width, meta.height),
+    };
+    let eff_profile = if analysis_src_w > 0 && analysis_src_h > 0 {
+        DeltaProfile::for_video(analysis_src_w, analysis_src_h, cfg.profile_preset)
     } else {
         cfg.profile.clone()
     };
 
-    let mut frame_reader = RgbFrameReader::open_rgb24(
+    let mut frame_reader = RgbFrameReader::open_rgb24_with_roi(
         &tools,
         &source.local_path,
         cfg.sample_fps,
         eff_profile.analysis_width,
         eff_profile.analysis_height,
+        index_roi_px,
     )?;
     let mut analyzer = DeltaAnalyzer::new(eff_profile.clone(), cfg.detail, cfg.sample_fps);
     let mut frame_buf = Vec::new();

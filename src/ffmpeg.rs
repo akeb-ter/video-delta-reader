@@ -339,7 +339,19 @@ impl RawFramePipeReader {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        Self::open_pix_fmt(tools, input, sample_fps, width, height, "gray", 1)
+        Self::open_pix_fmt(tools, input, sample_fps, width, height, "gray", 1, None)
+    }
+
+    /// Spawns FFmpeg to emit downscaled `rgb24` rawvideo frames at `sample_fps` (optionally cropped to `roi_px`).
+    pub fn open_rgb24_with_roi(
+        tools: &ToolPaths,
+        input: &Path,
+        sample_fps: f64,
+        width: u32,
+        height: u32,
+        roi_px: Option<crate::config::PixelRect>,
+    ) -> Result<Self> {
+        Self::open_pix_fmt(tools, input, sample_fps, width, height, "rgb24", 3, roi_px)
     }
 
     /// Spawns FFmpeg to emit downscaled `rgb24` rawvideo frames at `sample_fps`.
@@ -350,7 +362,7 @@ impl RawFramePipeReader {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        Self::open_pix_fmt(tools, input, sample_fps, width, height, "rgb24", 3)
+        Self::open_pix_fmt(tools, input, sample_fps, width, height, "rgb24", 3, None)
     }
 
     /// Spawns FFmpeg to emit native-resolution, native-FPS rawvideo frames for a `[start_sec, start_sec + window_sec]` window.
@@ -400,6 +412,7 @@ impl RawFramePipeReader {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_pix_fmt(
         tools: &ToolPaths,
         input: &Path,
@@ -408,8 +421,15 @@ impl RawFramePipeReader {
         height: u32,
         pix_fmt: &str,
         channels: usize,
+        roi_px: Option<crate::config::PixelRect>,
     ) -> Result<Self> {
-        let vf = format!("fps={sample_fps},scale={width}:{height}:flags=area,format={pix_fmt}");
+        let vf = match roi_px {
+            Some(r) => format!(
+                "fps={sample_fps},crop={}:{}:{}:{},scale={width}:{height}:flags=area,format={pix_fmt}",
+                r.w, r.h, r.x, r.y
+            ),
+            None => format!("fps={sample_fps},scale={width}:{height}:flags=area,format={pix_fmt}"),
+        };
         let frame_bytes = (width as usize) * (height as usize) * channels;
         let mut child = Command::new(&tools.ffmpeg)
             .args(["-v", "error", "-nostdin", "-i"])
@@ -645,23 +665,64 @@ pub fn pack_labeled_collage_png(
 
     const GUTTER: u32 = 8;
     const HEADER_H: u32 = 22;
-    let cols = if tiles.len() <= 2 {
-        tiles.len() as u32
-    } else if tiles.len() <= 4 {
-        2
-    } else {
-        3
-    };
-    let rows = (tiles.len() as u32).div_ceil(cols);
+    const PORTRAIT_MAX_HEIGHT: u32 = 768;
 
-    // Target per-tile width fits cleanly inside 1568px without double-downscaling a 3x3 page.
-    let target_cap = if cols >= 3 { 512 } else { 780 };
-    let cell_w = tiles
+    let n = tiles.len() as u32;
+    let width_cap = if max_dim > 0 { max_dim } else { 1568 };
+    let max_tile_w = tiles.iter().map(|(_, im)| im.width()).max().unwrap_or(512);
+    let max_aspect = tiles
         .iter()
-        .map(|(_, im)| im.width())
-        .max()
-        .unwrap_or(512)
-        .min(target_cap);
+        .map(|(_, im)| im.height() as f64 / im.width().max(1) as f64)
+        .fold(0.5f64, f64::max);
+    let is_portrait_majority = {
+        let portrait_cnt = tiles
+            .iter()
+            .filter(|(_, im)| (im.height() as f64) > (im.width() as f64) * 1.15)
+            .count();
+        portrait_cnt * 2 > tiles.len()
+    };
+
+    // Choose (cols, cell_w) adaptively: keep portrait collages <= 768px tall (1 Gemini tile row)
+    // while maximizing per-tile rendered area, and fall back to classic 1/2/3-col grid otherwise.
+    let (cols, rows, cell_w) = if is_portrait_majority && n > 1 {
+        let mut best: Option<(u32, u32, u32, f64)> = None;
+        for c in 1..=n {
+            let r = n.div_ceil(c);
+            let max_w_for_canvas = width_cap.saturating_sub((c + 1) * GUTTER) / c.max(1);
+            let h_overhead = r * HEADER_H + (r + 1) * GUTTER;
+            let h_avail = PORTRAIT_MAX_HEIGHT.saturating_sub(h_overhead) / r.max(1);
+            let max_w_for_height = ((h_avail as f64 / max_aspect).floor() as u32).max(1);
+            let cw = max_tile_w.min(max_w_for_canvas).min(max_w_for_height);
+            if cw < 96 {
+                continue;
+            }
+            let est_h = (cw as f64 * max_aspect).round();
+            let area = cw as f64 * est_h;
+            if best.is_none_or(|b| area > b.3) {
+                best = Some((c, r, cw, area));
+            }
+        }
+        if let Some((c, r, cw, _)) = best {
+            (c, r, cw)
+        } else {
+            let c = n;
+            let cw = (width_cap.saturating_sub((c + 1) * GUTTER) / c.max(1))
+                .min(max_tile_w)
+                .max(64);
+            (c, 1, cw)
+        }
+    } else {
+        let c = if n <= 2 {
+            n
+        } else if n <= 4 {
+            2
+        } else {
+            3
+        };
+        let r = n.div_ceil(c);
+        let target_cap = if c >= 3 { 512 } else { 780 };
+        (c, r, max_tile_w.min(target_cap))
+    };
 
     let resized: Vec<(&str, image::RgbaImage)> = tiles
         .iter()

@@ -7,23 +7,35 @@ use serde::{Deserialize, Serialize};
 use crate::config::{PixelRect, RevealMode, TemporalProbeMode, round4};
 use crate::error::{Result, VdrError};
 use crate::ffmpeg::{RawFramePipeReader, ToolPaths, VideoMeta, pack_labeled_collage_png};
+use crate::motion::{LayerMeta, MotionAnalysis, analyze_frame_sequence, render_layers_collage};
 use crate::timeline::TimelineEvent;
 
-const MAX_AUTO_PROBE_WINDOWS: usize = 12;
+const MAX_AUTO_PROBE_WINDOWS: usize = 5;
+const MAX_MOTION_FRAMES: usize = 10;
 
-/// Native-resolution temporal/illusion signal detected inside a scene (`v5` schema).
+/// Native-resolution temporal/illusion signal detected inside a scene (`v6` schema).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TemporalSignal {
-    /// Classification such as `"flicker_contrast"` or `"fast_transient"`.
+    /// Classification such as `"kinetic_scroll"`, `"kinetic_similarity"`, `"multi_layer_motion"`, `"flicker_contrast"`, or `"localized_motion"`.
     pub kind: String,
     /// Normalized `[x, y, w, h]` ROI in `0.0..=1.0`.
     pub roi: [f64; 4],
     /// Normalized signal confidence/strength in `0.0..=1.0`.
     pub score: f64,
-    /// Recommended `--reveal` mode (`diff`, `trails`, `std`, etc.).
+    /// Recommended `--reveal` mode (`bg_comp`, `layers`, `diff`, `trails`, `std`, etc.).
     pub recommended_mode: String,
-    /// Mean consecutive-frame luminance absdiff (`0..255`) inside the ROI.
+    /// Mean consecutive-frame luminance absdiff (`0..255`) inside the ROI (or raw bg diff before compensation).
     pub mean_abs_diff: f64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub layer_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub motion_dx: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub motion_dy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub angle_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scale: Option<f64>,
 }
 
 /// Output produced by rendering a temporal or spatial-illusion reveal transform.
@@ -32,6 +44,7 @@ pub struct RevealRender {
     pub image: DynamicImage,
     pub mode_used: String,
     pub scores: Option<BTreeMap<String, f64>>,
+    pub layers: Option<Vec<LayerMeta>>,
 }
 
 /// Streaming single-pass pixel accumulator over native-resolution frames in a window.
@@ -46,6 +59,7 @@ pub struct WindowAccum {
     prev_gray: Vec<u8>,
     mid_gray: Vec<u8>,
     mid_rgb: Vec<u8>,
+    frames: Vec<Vec<u8>>,
     diff_sum: Vec<f64>,
     mean_sum: Vec<f64>,
     sq_sum: Vec<f64>,
@@ -66,6 +80,7 @@ impl WindowAccum {
             prev_gray: Vec::with_capacity(len),
             mid_gray: Vec::with_capacity(len),
             mid_rgb: Vec::new(),
+            frames: Vec::with_capacity(MAX_MOTION_FRAMES),
             diff_sum: vec![0.0; len],
             mean_sum: vec![0.0; len],
             sq_sum: vec![0.0; len],
@@ -125,9 +140,36 @@ impl WindowAccum {
             }
         }
 
+        if self.frames.len() < MAX_MOTION_FRAMES {
+            self.frames.push(gray.to_vec());
+        }
+
         self.prev_gray.clear();
         self.prev_gray.extend_from_slice(gray);
         self.frame_count += 1;
+    }
+
+    /// Runs the coarse-to-fine pure-Rust motion engine over retained consecutive frames.
+    pub fn motion_analysis(&self) -> Option<MotionAnalysis> {
+        let refs: Vec<&[u8]> = self.frames.iter().map(|v| v.as_slice()).collect();
+        analyze_frame_sequence(&refs, self.width as usize, self.height as usize)
+    }
+
+    fn normal_dynamic_image(&self) -> DynamicImage {
+        let w = self.width;
+        let h = self.height;
+        if self.mid_rgb.len() == (w as usize) * (h as usize) * 3 {
+            RgbImage::from_raw(w, h, self.mid_rgb.clone())
+                .map(DynamicImage::ImageRgb8)
+                .unwrap_or_else(|| DynamicImage::ImageLuma8(luma_from_u8(w, h, &self.mid_gray)))
+        } else {
+            let buf = if self.mid_gray.is_empty() {
+                &self.prev_gray
+            } else {
+                &self.mid_gray
+            };
+            DynamicImage::ImageLuma8(luma_from_u8(w, h, buf))
+        }
     }
 
     /// Mean frame-to-frame absdiff (`0.0..255.0`) per pixel.
@@ -204,6 +246,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "diff".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::Mean => {
@@ -212,6 +255,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "mean".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::Std => {
@@ -220,6 +264,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "std".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::Trails => {
@@ -228,6 +273,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "trails".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::BgSub => {
@@ -237,6 +283,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "bg_sub".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::Squint => {
@@ -247,6 +294,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "squint".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::Stereogram => {
@@ -257,6 +305,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "stereogram".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::Contrast => {
@@ -265,6 +314,7 @@ impl WindowAccum {
                     image: DynamicImage::ImageLuma8(img),
                     mode_used: "contrast".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
             RevealMode::RgbSplit => {
@@ -273,18 +323,85 @@ impl WindowAccum {
                     image: img,
                     mode_used: "rgb_split".to_string(),
                     scores: None,
+                    layers: None,
                 })
             }
-            RevealMode::Sheet => {
-                let normal_img = if self.mid_rgb.len() == (w as usize) * (h as usize) * 3 {
-                    RgbImage::from_raw(w, h, self.mid_rgb.clone())
-                        .map(DynamicImage::ImageRgb8)
-                        .unwrap_or_else(|| {
-                            DynamicImage::ImageLuma8(luma_from_u8(w, h, &self.mid_gray))
-                        })
-                } else {
-                    DynamicImage::ImageLuma8(luma_from_u8(w, h, &self.mid_gray))
+            RevealMode::BgComp => {
+                let Some(analysis) = self.motion_analysis() else {
+                    let img = render_diff_image(w, h, &self.diff_mean_map(), invert);
+                    return Ok(RevealRender {
+                        image: DynamicImage::ImageLuma8(img),
+                        mode_used: "diff".to_string(),
+                        scores: None,
+                        layers: None,
+                    });
                 };
+                let mask = apply_optional_invert(&analysis.bg_comp_clean, invert);
+                let layers: Vec<LayerMeta> = analysis.layers.into_iter().map(|l| l.meta).collect();
+                Ok(RevealRender {
+                    image: DynamicImage::ImageLuma8(mask),
+                    mode_used: "bg_comp".to_string(),
+                    scores: None,
+                    layers: (!layers.is_empty()).then_some(layers),
+                })
+            }
+            RevealMode::Flow => {
+                let Some(analysis) = self.motion_analysis() else {
+                    return Err(VdrError::InvalidInput(
+                        "need >= 2 frames for optical flow visualization".into(),
+                    ));
+                };
+                let layers: Vec<LayerMeta> = analysis.layers.into_iter().map(|l| l.meta).collect();
+                Ok(RevealRender {
+                    image: DynamicImage::ImageRgb8(analysis.flow_rgb),
+                    mode_used: "flow".to_string(),
+                    scores: None,
+                    layers: (!layers.is_empty()).then_some(layers),
+                })
+            }
+            RevealMode::Layers => {
+                let normal_img = self.normal_dynamic_image();
+                let trails_img = DynamicImage::ImageLuma8(stretch_map_to_luma(
+                    w,
+                    h,
+                    &self.trails_map(),
+                    0.005,
+                    0.995,
+                    invert,
+                ));
+                let radius = (w.min(h) / 48).clamp(3, 18) as usize;
+                let squint_blur =
+                    box_blur_f64(&self.mid_gray_f64(), w as usize, h as usize, radius);
+                let squint_img = DynamicImage::ImageLuma8(stretch_map_to_luma(
+                    w,
+                    h,
+                    &squint_blur,
+                    0.01,
+                    0.99,
+                    invert,
+                ));
+                if let Some(analysis) = self.motion_analysis() {
+                    let (sheet_img, _) = render_layers_collage(
+                        &normal_img,
+                        Some(&trails_img),
+                        Some(&squint_img),
+                        &analysis,
+                        1568,
+                    )?;
+                    let layers: Vec<LayerMeta> =
+                        analysis.layers.into_iter().map(|l| l.meta).collect();
+                    Ok(RevealRender {
+                        image: sheet_img,
+                        mode_used: "layers".to_string(),
+                        scores: None,
+                        layers: (!layers.is_empty()).then_some(layers),
+                    })
+                } else {
+                    self.render_mode(RevealMode::Sheet, invert)
+                }
+            }
+            RevealMode::Sheet => {
+                let normal_img = self.normal_dynamic_image();
                 let diff_img = DynamicImage::ImageLuma8(render_diff_image(
                     w,
                     h,
@@ -327,14 +444,28 @@ impl WindowAccum {
                     invert,
                 ));
 
-                let labeled = vec![
-                    ("normal".to_string(), normal_img),
-                    ("diff".to_string(), diff_img),
-                    ("mean".to_string(), mean_img),
-                    ("std".to_string(), std_img),
-                    ("trails".to_string(), trails_img),
-                    ("squint".to_string(), squint_img),
-                ];
+                let mut labeled = vec![("normal".to_string(), normal_img)];
+                let mut sheet_layers = None;
+                if let Some(analysis) = self.motion_analysis() {
+                    labeled.push((
+                        "bg_comp".to_string(),
+                        DynamicImage::ImageLuma8(analysis.bg_comp_clean.clone()),
+                    ));
+                    labeled.push((
+                        "flow".to_string(),
+                        DynamicImage::ImageRgb8(analysis.flow_rgb.clone()),
+                    ));
+                    let metas: Vec<LayerMeta> =
+                        analysis.layers.into_iter().map(|l| l.meta).collect();
+                    if !metas.is_empty() {
+                        sheet_layers = Some(metas);
+                    }
+                }
+                labeled.push(("diff".to_string(), diff_img));
+                labeled.push(("mean".to_string(), mean_img));
+                labeled.push(("std".to_string(), std_img));
+                labeled.push(("trails".to_string(), trails_img));
+                labeled.push(("squint".to_string(), squint_img));
                 let png = pack_labeled_collage_png(&labeled, 1568)?;
                 let sheet_img =
                     image::load_from_memory_with_format(&png.bytes, image::ImageFormat::Png)?;
@@ -342,6 +473,7 @@ impl WindowAccum {
                     image: sheet_img,
                     mode_used: "sheet".to_string(),
                     scores: None,
+                    layers: sheet_layers,
                 })
             }
             RevealMode::Auto => self.render_auto(invert),
@@ -351,7 +483,8 @@ impl WindowAccum {
     fn render_auto(&self, invert: Option<bool>) -> Result<RevealRender> {
         let w = self.width;
         let h = self.height;
-        let signal = detect_temporal_signal(self);
+        let signals = detect_temporal_signals(self);
+        let motion = self.motion_analysis();
 
         let diff_raw = self.diff_mean_map();
         let mean_raw = self.mean_map();
@@ -368,7 +501,10 @@ impl WindowAccum {
         );
         let contrast_raw = self.mid_gray_f64();
 
-        let candidates: [(&str, GrayImage); 8] = [
+        let trails_img = stretch_map_to_luma(w, h, &trails_raw, 0.005, 0.995, invert);
+        let squint_img = stretch_map_to_luma(w, h, &squint_raw, 0.01, 0.99, invert);
+
+        let mut candidates: Vec<(&str, GrayImage)> = vec![
             ("diff", render_diff_image(w, h, &diff_raw, invert)),
             (
                 "mean",
@@ -378,18 +514,12 @@ impl WindowAccum {
                 "std",
                 stretch_map_to_luma(w, h, &std_raw, 0.01, 0.99, invert),
             ),
-            (
-                "trails",
-                stretch_map_to_luma(w, h, &trails_raw, 0.005, 0.995, invert),
-            ),
+            ("trails", trails_img.clone()),
             (
                 "bg_sub",
                 stretch_map_to_luma(w, h, &bg_sub_raw, 0.02, 0.995, invert),
             ),
-            (
-                "squint",
-                stretch_map_to_luma(w, h, &squint_raw, 0.01, 0.99, invert),
-            ),
+            ("squint", squint_img.clone()),
             (
                 "stereogram",
                 stretch_map_to_luma(w, h, &stereo_raw, 0.02, 0.98, invert),
@@ -400,6 +530,10 @@ impl WindowAccum {
             ),
         ];
 
+        if let Some(m) = &motion {
+            candidates.push(("bg_comp", apply_optional_invert(&m.bg_comp_clean, invert)));
+        }
+
         let mut scores = BTreeMap::new();
         let mut best_name = "contrast".to_string();
         let mut best_score = -1.0_f64;
@@ -407,7 +541,12 @@ impl WindowAccum {
 
         for (name, img) in &candidates {
             let mut s = score_reveal_structure(img, w as usize, h as usize);
-            if let Some(sig) = &signal
+            if *name == "bg_comp"
+                && let Some(m) = &motion
+                && m.kinetic_score >= 0.30
+            {
+                s += 0.55 + m.kinetic_score * 0.45;
+            } else if let Some(sig) = signals.first()
                 && sig.recommended_mode == *name
             {
                 s += 0.35 + sig.score * 0.4;
@@ -424,11 +563,45 @@ impl WindowAccum {
             }
         }
 
+        // Anti-decoy multi-layer output: if kinetic foreground AND another spatial/velocity layer
+        // both carry meaningful structure, return a labeled multi-layer sheet instead of hiding either layer.
+        if let Some(m) = motion
+            && m.kinetic_score >= 0.30
+        {
+            let trails_score = scores.get("trails").copied().unwrap_or(0.0);
+            let squint_score = scores.get("squint").copied().unwrap_or(0.0);
+            let fg_clusters = m.layers.iter().filter(|l| !l.meta.is_background).count();
+            let has_secondary = fg_clusters >= 2 || trails_score >= 0.42 || squint_score >= 0.42;
+            let layer_metas: Vec<LayerMeta> = m.layers.iter().map(|l| l.meta.clone()).collect();
+            if has_secondary {
+                let (sheet_img, _) = render_layers_collage(
+                    &self.normal_dynamic_image(),
+                    Some(&DynamicImage::ImageLuma8(trails_img)),
+                    Some(&DynamicImage::ImageLuma8(squint_img)),
+                    &m,
+                    1568,
+                )?;
+                return Ok(RevealRender {
+                    image: sheet_img,
+                    mode_used: "layers".to_string(),
+                    scores: Some(scores),
+                    layers: (!layer_metas.is_empty()).then_some(layer_metas),
+                });
+            }
+            return Ok(RevealRender {
+                image: DynamicImage::ImageLuma8(apply_optional_invert(&m.bg_comp_clean, invert)),
+                mode_used: "bg_comp".to_string(),
+                scores: Some(scores),
+                layers: (!layer_metas.is_empty()).then_some(layer_metas),
+            });
+        }
+
         let img = best_img.unwrap_or_else(|| luma_from_u8(w, h, &self.mid_gray));
         Ok(RevealRender {
             image: DynamicImage::ImageLuma8(img),
             mode_used: best_name,
             scores: Some(scores),
+            layers: None,
         })
     }
 }
@@ -458,7 +631,10 @@ pub fn run_reveal_transform(
         Some(r) => (r.w, r.h),
         None => (meta.width, meta.height),
     };
-    let collect_rgb = matches!(mode, RevealMode::RgbSplit | RevealMode::Sheet);
+    let collect_rgb = matches!(
+        mode,
+        RevealMode::RgbSplit | RevealMode::Sheet | RevealMode::Layers | RevealMode::Auto
+    );
     let pix_fmt = if collect_rgb { "rgb24" } else { "gray" };
     let expected = ((meta.fps.max(1.0) * eff_win).round() as usize).max(2);
 
@@ -475,13 +651,19 @@ pub fn run_reveal_transform(
         }
     }
 
-    if accum.frame_count == 0 && eff_start > 0.1 {
-        let retry_start = (eff_start - eff_win).max(0.0);
+    // If `--time` landed too close to EOF (e.g. t=1.0 on a 1.015s video), step back so we still get a full burst.
+    if accum.frame_count < 3 && eff_start > 0.05 {
+        let retry_win = clamped_win.min(meta.duration_sec.max(clamped_win));
+        let retry_start = if meta.duration_sec > 0.0 {
+            (meta.duration_sec - retry_win).clamp(0.0, (eff_start - 0.15).max(0.0))
+        } else {
+            (eff_start - clamped_win).max(0.0)
+        };
         let mut retry = RawFramePipeReader::open_native_window(
             tools,
             video_path,
             retry_start,
-            eff_win,
+            retry_win,
             w,
             h,
             roi_px,
@@ -495,7 +677,9 @@ pub fn run_reveal_transform(
                 retry_accum.push_gray(&buf);
             }
         }
-        return retry_accum.render_mode(mode, invert);
+        if retry_accum.frame_count > accum.frame_count {
+            return retry_accum.render_mode(mode, invert);
+        }
     }
 
     accum.render_mode(mode, invert)
@@ -554,9 +738,16 @@ pub fn probe_candidate_scenes(
         }
         probed += 1;
 
-        if let Some(sig) = detect_temporal_signal(&accum) {
-            scenes[scene_idx].temporal = Some(sig);
-        }
+        let sigs: Vec<TemporalSignal> = detect_temporal_signals(&accum)
+            .into_iter()
+            .filter(|sig| {
+                sig.kind != "localized_motion"
+                    || probe_mode == TemporalProbeMode::On
+                    || scenes[scene_idx].motion_score < 0.04
+            })
+            .collect();
+        scenes[scene_idx].temporal = sigs.first().cloned();
+        scenes[scene_idx].signals = sigs;
     }
 
     Ok(probed)
@@ -568,6 +759,7 @@ pub fn select_probe_candidates(scenes: &[TimelineEvent], mode: TemporalProbeMode
         TemporalProbeMode::Off => Vec::new(),
         TemporalProbeMode::On => (0..scenes.len()).collect(),
         TemporalProbeMode::Auto => {
+            let short_clip = scenes.len() <= 3;
             let mut ranked: Vec<(usize, u32)> = scenes
                 .iter()
                 .enumerate()
@@ -578,16 +770,19 @@ pub fn select_probe_candidates(scenes: &[TimelineEvent], mode: TemporalProbeMode
                     let summary = sc.visual.as_ref().map(|v| v.summary.as_str()).unwrap_or("");
                     let note = sc.note.as_deref().unwrap_or("");
                     let mut priority = 0u32;
-                    if summary.contains("textured") {
+                    if summary.contains("textured")
+                        && (sc.motion_score < 0.25 || short_clip)
+                        && sc.peak_tile_score >= 0.45
+                    {
+                        priority += 4;
+                    }
+                    if note.contains("high-delta") && (sc.motion_score < 0.25 || short_clip) {
                         priority += 3;
                     }
-                    if summary.contains("flat") || summary.contains("static") {
+                    if sc.motion_score < 0.04 && sc.peak_tile_score < 0.15 {
                         priority += 2;
                     }
-                    if note.contains("high-delta") {
-                        priority += 3;
-                    }
-                    if sc.motion_score < 0.12 && sc.peak_tile_score >= 0.4 {
+                    if summary.contains("flat") && sc.motion_score < 0.08 {
                         priority += 2;
                     }
                     if priority >= 2 {
@@ -608,8 +803,188 @@ pub fn select_probe_candidates(scenes: &[TimelineEvent], mode: TemporalProbeMode
     }
 }
 
-/// Analyzes a [`WindowAccum`] for hidden flicker-contrast signals or compact transient motion.
+/// Analyzes a [`WindowAccum`] and returns every distinct temporal/kinetic/decoy signal (`v6`).
+pub fn detect_temporal_signals(accum: &WindowAccum) -> Vec<TemporalSignal> {
+    if accum.frame_count < 3 || accum.width < 16 || accum.height < 16 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let w = accum.width as usize;
+    let h = accum.height as usize;
+
+    // 1. Kinetic motion-compensation detector: require genuine background motion OR synthetic
+    // high-frequency random-dot/flicker texture, plus meaningful inter-frame residual diff so
+    // normal handheld/cooking/cycling footage does not trigger false multi-layer probes.
+    let classic = detect_classic_flicker_or_transient(accum);
+    let is_static_flicker = classic
+        .as_ref()
+        .is_some_and(|c| c.kind == "flicker_contrast");
+    if let Some(m) = accum.motion_analysis() {
+        let global_speed = m.global_dx.hypot(m.global_dy);
+        let has_coherent_bg_motion =
+            global_speed >= 0.5 || m.angle_deg.abs() >= 0.5 || (m.scale - 1.0).abs() >= 0.01;
+        let is_synthetic_texture = is_synthetic_high_freq_texture(accum);
+
+        let synthetic_trigger = is_synthetic_texture
+            && m.bg_diff_raw >= 4.0
+            && (has_coherent_bg_motion || m.kinetic_score >= 0.30);
+        let strong_bg_comp_trigger = has_coherent_bg_motion
+            && m.bg_diff_raw >= 12.0
+            && m.bg_cancel_ratio <= 0.35
+            && m.kinetic_score >= 0.45;
+
+        if (synthetic_trigger || strong_bg_comp_trigger)
+            && m.kinetic_score >= 0.30
+            && (!is_static_flicker || has_coherent_bg_motion)
+        {
+            let fg_clusters: Vec<_> = m.layers.iter().filter(|l| !l.meta.is_background).collect();
+            let trails_img = stretch_map_to_luma(
+                accum.width,
+                accum.height,
+                &accum.trails_map(),
+                0.005,
+                0.995,
+                None,
+            );
+            let trails_score = score_reveal_structure(&trails_img, w, h);
+            let has_multi_or_decoy = fg_clusters.len() >= 2 || trails_score >= 0.42;
+
+            let kind = if m.used_similarity {
+                "kinetic_similarity"
+            } else if fg_clusters.len() >= 2 {
+                "multi_layer_motion"
+            } else {
+                "kinetic_scroll"
+            };
+
+            out.push(TemporalSignal {
+                kind: kind.to_string(),
+                roi: m.fg_roi,
+                score: m.kinetic_score,
+                recommended_mode: if has_multi_or_decoy {
+                    "layers".to_string()
+                } else {
+                    "bg_comp".to_string()
+                },
+                mean_abs_diff: m.bg_diff_raw,
+                layer_label: Some("bg_comp".to_string()),
+                motion_dx: Some(m.global_dx),
+                motion_dy: Some(m.global_dy),
+                angle_deg: (m.angle_deg.abs() >= 0.25).then_some(m.angle_deg),
+                scale: ((m.scale - 1.0).abs() >= 0.01).then_some(m.scale),
+            });
+
+            for l in fg_clusters.iter().take(3) {
+                out.push(TemporalSignal {
+                    kind: "velocity_layer".to_string(),
+                    roi: m.fg_roi,
+                    score: round4((l.meta.area_frac * 2.5).clamp(0.25, 0.95)),
+                    recommended_mode: "layers".to_string(),
+                    mean_abs_diff: m.bg_diff_raw,
+                    layer_label: Some(l.meta.label.clone()),
+                    motion_dx: Some(l.meta.vx),
+                    motion_dy: Some(l.meta.vy),
+                    angle_deg: None,
+                    scale: None,
+                });
+            }
+
+            if trails_score >= 0.42 {
+                out.push(TemporalSignal {
+                    kind: "static_trails_layer".to_string(),
+                    roi: [0.0, 0.0, 1.0, 1.0],
+                    score: round4(trails_score),
+                    recommended_mode: "trails".to_string(),
+                    mean_abs_diff: m.bg_diff_comp,
+                    layer_label: Some("trails".to_string()),
+                    motion_dx: None,
+                    motion_dy: None,
+                    angle_deg: None,
+                    scale: None,
+                });
+            }
+
+            return out;
+        }
+    }
+
+    // 2. Classic stationary-bg flicker-contrast & localized transient detectors.
+    if let Some(classic) = classic {
+        out.push(classic);
+    }
+    out
+}
+
+/// Detects synthetic random-dot / high-frequency binary-like textures vs. natural camera scenes.
+fn is_synthetic_high_freq_texture(accum: &WindowAccum) -> bool {
+    let w = accum.width as usize;
+    let h = accum.height as usize;
+    let mid = &accum.mid_gray;
+    if accum.width < 8 || accum.height < 8 || mid.len() < w * h {
+        return false;
+    }
+    let mut high_adj = 0usize;
+    let mut adj_total = 0usize;
+    let mut extreme_or_quant = [0u32; 16];
+    let mut extremes = 0usize;
+    let step = ((w * h) / 8192).max(1);
+    let mut sampled = 0usize;
+
+    let mut idx = 0usize;
+    while idx < w * h {
+        let x = idx % w;
+        let y = idx / w;
+        let v = mid[idx];
+        extreme_or_quant[(v >> 4) as usize] += 1;
+        if v <= 36 || v >= 219 {
+            extremes += 1;
+        }
+        if x + 1 < w {
+            if v.abs_diff(mid[idx + 1]) >= 22 {
+                high_adj += 1;
+            }
+            adj_total += 1;
+        }
+        if y + 1 < h {
+            if v.abs_diff(mid[idx + w]) >= 22 {
+                high_adj += 1;
+            }
+            adj_total += 1;
+        }
+        sampled += 1;
+        idx += step;
+    }
+
+    if sampled == 0 || adj_total == 0 {
+        return false;
+    }
+    let edge_frac = high_adj as f64 / adj_total as f64;
+    let extreme_frac = extremes as f64 / sampled as f64;
+    let active_bins = extreme_or_quant
+        .iter()
+        .filter(|&&c| (c as f64 / sampled as f64) >= 0.02)
+        .count();
+
+    edge_frac >= 0.35 && (extreme_frac >= 0.65 || active_bins <= 6)
+}
+
+/// Returns the primary temporal signal (backward-compatible wrapper around [`detect_temporal_signals`]).
 pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
+    detect_temporal_signals(accum).into_iter().next()
+}
+
+fn apply_optional_invert(img: &GrayImage, invert: Option<bool>) -> GrayImage {
+    if invert.unwrap_or(false) {
+        let inv: Vec<u8> = img.as_raw().iter().map(|&v| 255 - v).collect();
+        ImageBuffer::from_raw(img.width(), img.height(), inv).unwrap_or_else(|| img.clone())
+    } else {
+        img.clone()
+    }
+}
+
+/// Analyzes a [`WindowAccum`] for stationary-bg flicker-contrast signals or compact transient motion.
+fn detect_classic_flicker_or_transient(accum: &WindowAccum) -> Option<TemporalSignal> {
     if accum.frame_count < 4 || accum.width < 16 || accum.height < 16 {
         return None;
     }
@@ -676,9 +1051,13 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
             let ds_mu = sum_ds / n;
             let ds_std = ((sq_ds / n) - ds_mu * ds_mu).max(0.0).sqrt();
 
-            // Flicker/dot-noise indicator: rapid frame-to-frame luminance swing OR dense 1px dot noise
-            // combined with emergent smoothed-diff variance that outweighs single-frame blur texture.
-            if mean_df >= 18.0 && mean_hf >= 14.0 && (ds_std >= 3.0 || mean_df >= 35.0) {
+            // Flicker/dot-noise interior tile: rapid frame-to-frame luminance swing + dense high-freq dot noise,
+            // excluding high-contrast UI borders (`mb_std < 28.0`) so border transitions don't mask interior text.
+            if mean_df >= 18.0
+                && mean_hf >= 14.0
+                && mb_std < 28.0
+                && (ds_std >= 3.0 || mean_df >= 35.0)
+            {
                 flicker_tiles.push((tx, ty, mean_df));
             }
             if mean_df >= 12.0 && mb_std < 35.0 {
@@ -687,8 +1066,8 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
         }
     }
 
-    // Measure contrast inside the flicker ROI itself across 8x8 pixel sub-patches.
-    if !flicker_tiles.is_empty() {
+    // Measure contrast inside the interior flicker ROI itself across 10x10 pixel sub-patches.
+    if flicker_tiles.len() >= 2 {
         let (x0_t, y0_t, x1_t, y1_t) = tile_bounds(&flicker_tiles);
         let px0 = x0_t * tw;
         let py0 = y0_t * th;
@@ -723,7 +1102,7 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
         // `ds_std / raw_std >= 0.28`, whereas spatially uncorrelated TV static collapses by ~1/sqrt(area)).
         let coherence = ds_std / raw_std.max(1.0);
         let contrast_ratio = (patch_diff_std + 0.5) / (patch_mid_std + 1.0);
-        if patch_diff_std >= 7.5
+        if patch_diff_std >= 5.5
             && coherence >= 0.28
             && (ds_std > mb_std * 0.65 || contrast_ratio >= 1.15)
         {
@@ -739,6 +1118,11 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
                 score: round4(score),
                 recommended_mode: "diff".to_string(),
                 mean_abs_diff: round4(mean_abs),
+                layer_label: None,
+                motion_dx: None,
+                motion_dy: None,
+                angle_deg: None,
+                scale: None,
             });
         }
     }
@@ -767,7 +1151,7 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
 
     let total_tiles = (cols * rows) as f64;
     let active_frac = active_std_tiles.len() as f64 / total_tiles.max(1.0);
-    if !active_std_tiles.is_empty() && active_frac <= 0.35 {
+    if !active_std_tiles.is_empty() && active_frac <= 0.22 {
         let (x0_t, y0_t, x1_t, y1_t) = tile_bounds(&active_std_tiles);
         let px0 = x0_t * tw;
         let py0 = y0_t * th;
@@ -775,7 +1159,7 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
         let py1 = if y1_t + 1 == rows { h } else { (y1_t + 1) * th };
         let mean_std = active_std_tiles.iter().map(|t| t.2).sum::<f64>()
             / active_std_tiles.len().max(1) as f64;
-        if motion_tiles.len() as f64 / total_tiles.max(1.0) <= 0.4 {
+        if motion_tiles.len() as f64 / total_tiles.max(1.0) <= 0.25 {
             return Some(TemporalSignal {
                 kind: "localized_motion".to_string(),
                 roi: [
@@ -787,6 +1171,11 @@ pub fn detect_temporal_signal(accum: &WindowAccum) -> Option<TemporalSignal> {
                 score: round4((mean_std / 64.0).clamp(0.25, 0.95)),
                 recommended_mode: "trails".to_string(),
                 mean_abs_diff: round4(mean_std),
+                layer_label: None,
+                motion_dx: None,
+                motion_dy: None,
+                angle_deg: None,
+                scale: None,
             });
         }
     }
