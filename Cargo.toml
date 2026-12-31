@@ -7,6 +7,16 @@ description = "Temporal Delta Compression + Zoom-On-Demand video reader for LLM 
 license = "MIT"
 repository = "https://github.com/akeb-ter/video-delta-reader"
 readme = "README.md"
+exclude = [
+  "docs/**",
+  "benches/**",
+  "npm/**",
+  ".github/**",
+  ".claude/**",
+  "commands/**",
+  "dist/**",
+  "server.json",
+]
 keywords = ["video", "llm", "agent", "mcp", "ffmpeg"]
 categories = ["command-line-utilities", "multimedia::video"]
 

@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/akeb-ter/video-delta-reader.git"
+    "url": "git+https://github.com/akeb-ter/video-delta-reader.git"
   },
   "homepage": "https://github.com/akeb-ter/video-delta-reader",
   "bin": {
