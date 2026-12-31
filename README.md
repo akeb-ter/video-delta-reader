@@ -174,6 +174,10 @@ vdr inspect ghost_font.mp4 --time 0.2 --reveal layers
 
 ![Video Delta Reader architecture flowchart](docs/assets/architecture.svg)
 
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI checks, and PR guidelines.
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
