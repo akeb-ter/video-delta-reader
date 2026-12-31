@@ -25,7 +25,7 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
 ---
 
 > ### Hosted Cloud MCP & Custom B2B Pipelines
-> - **Hosted Cloud MCP (Early Access Waitlist):** YouTube/Drive/S3 URL ingestion, fast GPU Whisper transcription, and persistent multi-video RAG memory → **[Join Waitlist](https://tally.so/forms/o9o0Z5/)**
+> - **Hosted Cloud MCP (Early Access Waitlist):** YouTube/Drive/S3 URL ingestion, fast GPU Whisper transcription, and persistent multi-video RAG memory → **[Join Waitlist](https://tally.so/r/o9o0Z5?src=page)**
 > - **Custom B2B Video Pipelines:** Agency auto-assembly, UGC ad intelligence, dashcam/CCTV review → **[akebkel.dev@gmail.com](mailto:akebkel.dev@gmail.com)**
 
 ---
