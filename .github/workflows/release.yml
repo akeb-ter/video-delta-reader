@@ -70,7 +70,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\vdr.exe" "$stage\vdr.exe"
           Copy-Item README.md, SKILL.md, LICENSE "$stage\"
-          Compress-Archive -Path "$stage\*" -DestinationPath "${stage}.zip" -Force
+          Compress-Archive -Path $stage -DestinationPath "${stage}.zip" -Force
           "ASSET_NAME=${stage}.zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload release asset

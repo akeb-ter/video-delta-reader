@@ -80,8 +80,12 @@ async function ensureBinary() {
   const cacheDir = getCacheDir();
   const archiveName = `vdr-${VERSION}-${target}`;
   const binPath = path.join(cacheDir, archiveName, bin);
+  const rootBinPath = path.join(cacheDir, bin);
   if (fs.existsSync(binPath)) {
     return binPath;
+  }
+  if (fs.existsSync(rootBinPath)) {
+    return rootBinPath;
   }
 
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -109,10 +113,13 @@ async function ensureBinary() {
   }
   fs.unlinkSync(archiveFile);
 
-  if (!fs.existsSync(binPath)) {
-    throw new Error(`Extracted archive did not contain expected binary: ${binPath}`);
+  if (fs.existsSync(binPath)) {
+    return binPath;
   }
-  return binPath;
+  if (fs.existsSync(rootBinPath)) {
+    return rootBinPath;
+  }
+  throw new Error(`Extracted archive did not contain expected binary: ${binPath}`);
 }
 
 async function main() {

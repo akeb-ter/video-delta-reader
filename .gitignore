@@ -1,8 +1,12 @@
 /target/
+/dist/
 .vdr-cache/
 *.png
 !docs/assets/*.png
+*.jpg
+!docs/assets/*.jpg
 *.mp4
+!docs/assets/demo.mp4
 *.mkv
 *.mov
 *.webm

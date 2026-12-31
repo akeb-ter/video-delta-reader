@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/license-MIT-000000.svg?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/version-v0.7.0-FF4444.svg?style=flat-square" alt="Version v0.7.0" />
   <img src="https://img.shields.io/badge/MCP_Registry-io.github.akeb--ter%2Fvideo--delta--reader-111111?style=flat-square" alt="MCP Registry" />
+  <a href="https://akeb-ter.github.io/video-delta-reader/"><img src="https://img.shields.io/badge/docs_%26_demo-GitHub_Pages-22C55E?style=flat-square" alt="Docs & Live Demo" /></a>
 </p>
 
 Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or huge contact sheets into the context window—burning **millions of vision tokens** on static backgrounds and unreadable downscaled text.
@@ -35,7 +36,7 @@ Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or
   <img src="docs/assets/demo-teaser.gif" width="720" alt="Video Delta Reader 48-second demo teaser" />
 </p>
 
-> **[▶ Watch the Full 48-Second Demo (Coming Soon)](https://youtu.be/TODO-DEMO-VIDEO-ID)** <!-- TODO: replace with live YouTube demo URL or thumbnail embed -->
+> **[▶ Watch the Full 48-Second Demo on GitHub Pages](https://akeb-ter.github.io/video-delta-reader/#demo)**
 
 ---
 

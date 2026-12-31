@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Delta Reader (vdr) — Read 2-hour videos in 98% fewer tokens</title>
+  <meta name="description" content="Pure-Rust CLI &amp; MCP server replacing brute-force 1 FPS frame dumps with Temporal Delta Compression + Zoom-On-Demand. 4.07 MB single binary, 98.46% weighted token reduction." />
+  <meta property="og:title" content="Video Delta Reader (vdr) v0.7.0" />
+  <meta property="og:description" content="Read 2-hour videos in 98% fewer tokens. Pure-Rust Temporal Delta Compression + Zoom-On-Demand CLI &amp; MCP server." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://akeb-ter.github.io/video-delta-reader/" />
+  <meta property="og:image" content="https://akeb-ter.github.io/video-delta-reader/assets/demo-poster.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@700;800;900&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Top Navigation -->
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="assets/logo.svg" alt="vdr logo" width="28" height="28" />
+        <span class="brand-name">video-delta-reader</span>
+        <span class="brand-ver">v0.7.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#demo">Demo</a>
+        <a href="#calculator">Calculator</a>
+        <a href="#proofs">Proofs</a>
+        <a href="#quickstart">Quickstart</a>
+        <a class="nav-cta" href="https://github.com/akeb-ter/video-delta-reader" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span>Temporal Delta Compression + Zoom-On-Demand</span>
+          <span class="eyebrow-accent">MIT · Pure Rust · MCP</span>
+        </div>
+
+        <div class="hero-grid">
+          <div>
+            <h1 class="hero-title">
+              STOP DUMPING<br />
+              <span class="slab-red">1 FPS</span> FRAMES.
+            </h1>
+            <p class="hero-sub">
+              Read <strong>2-hour videos in 98% fewer tokens.</strong>
+              <code>vdr</code> is a <strong>4.07 MB pure-Rust CLI &amp; MCP server</strong> that maps scene cuts, motion deltas, audio, and OCR locally before cropping only the exact frames your LLM needs to see.
+            </p>
+            <div class="hero-actions">
+              <div class="cmd-box">
+                <span class="cmd-prompt">$</span>
+                <code id="hero-cmd">npx -y vdr-mcp</code>
+                <button class="btn btn-sm" type="button" data-copy-target="hero-cmd">Copy</button>
+              </div>
+              <a class="btn btn-primary" href="#quickstart">AI Agent Setup →</a>
+              <a class="btn" href="#demo">▶ Watch 48s Demo</a>
+            </div>
+          </div>
+
+          <aside class="hero-stat-card" aria-label="Benchmark headline metric">
+            <div class="dot-matrix" aria-hidden="true">
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span>
+              <span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell"></span><span class="dot-cell red"></span><span class="dot-cell red"></span>
+            </div>
+            <div class="big-metric tabular">98.46%</div>
+            <div class="big-metric-label">Weighted token reduction · 12 videos (2.09 hr)</div>
+          </aside>
+        </div>
+
+        <div class="stat-strip">
+          <div class="stat-cell">
+            <div class="stat-val tabular">4.07 MB</div>
+            <div class="stat-key">Single Rust Binary</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-val green tabular">0 TOK</div>
+            <div class="stat-key">Stage 1 Vision Cost</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-val tabular">15.8× RT</div>
+            <div class="stat-key">Local CPU Speed</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-val red tabular">2 TOOLS</div>
+            <div class="stat-key">video_index · video_inspect</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Inline 60fps Demo Video Player -->
+    <section id="demo">
+      <div class="container">
+        <div class="eyebrow">
+          <span>01 // Launch Demo</span>
+          <span class="eyebrow-green">48.5s · 720p30 Web · BGM Only</span>
+        </div>
+        <h2>Watch <code>vdr</code> in 48 Seconds</h2>
+        <p class="section-sub">
+          Real benchmark runs across coding tutorials, a 70-minute road race telemetry HUD, silent vertical cooking Shorts, and Mixfont Ghost Font optical illusions.
+        </p>
+
+        <div class="monitor-frame">
+          <div class="monitor-bar">
+            <span class="monitor-live"><span class="rec-dot" aria-hidden="true"></span> vdr-demo-v0.7.0.mp4</span>
+            <span class="tabular">H.264 · 30 FPS · +FASTSTART</span>
+          </div>
+          <video
+            id="demo-video"
+            class="demo-video"
+            controls
+            playsinline
+            preload="metadata"
+            poster="assets/demo-poster.jpg"
+          >
+            <source src="assets/demo.mp4" type="video/mp4" />
+            Your browser does not support HTML5 video playback.
+          </video>
+          <div class="chapters" role="group" aria-label="Demo video chapters">
+            <button class="chapter-btn active" type="button" data-time="0"><span>00:00</span>Hook</button>
+            <button class="chapter-btn" type="button" data-time="11"><span>00:11</span>Stage 1 Index</button>
+            <button class="chapter-btn" type="button" data-time="17"><span>00:17</span>Stage 2 ROI</button>
+            <button class="chapter-btn" type="button" data-time="23"><span>00:23</span>Silent Visuals</button>
+            <button class="chapter-btn" type="button" data-time="28"><span>00:28</span>Ghost Font</button>
+            <button class="chapter-btn" type="button" data-time="34"><span>00:34</span>12-Video Curve</button>
+            <button class="chapter-btn" type="button" data-time="40"><span>00:40</span>MCP + /vdr</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Token Cost Calculator -->
+    <section id="calculator">
+      <div class="container">
+        <div class="eyebrow">
+          <span>02 // Interactive Estimator</span>
+          <span>Log-scale · 10s to 3 hours</span>
+        </div>
+        <h2>Token Cost Calculator</h2>
+        <p class="section-sub">
+          Drag the duration slider to compare brute-force 1 FPS video/image APIs against <code>vdr</code>'s sub-linear Temporal Delta Compression + targeted ROI curve.
+        </p>
+
+        <div class="calc-panel">
+          <div class="calc-controls">
+            <div class="calc-presets" role="group" aria-label="Duration presets">
+              <button class="preset-btn" type="button" data-sec="18">18s Short</button>
+              <button class="preset-btn" type="button" data-sec="149">2m Tutorial</button>
+              <button class="preset-btn" type="button" data-sec="1248">20m Build</button>
+              <button class="preset-btn active" type="button" data-sec="4219">70m Race</button>
+              <button class="preset-btn" type="button" data-sec="7200">2h Podcast</button>
+            </div>
+            <div class="calc-readout tabular">Duration: <strong id="calc-duration">1h 10m 19s</strong></div>
+          </div>
+
+          <input
+            id="duration-slider"
+            class="calc-slider"
+            type="range"
+            min="0"
+            max="1000"
+            value="860"
+            aria-label="Video duration slider"
+          />
+
+          <div class="calc-bars">
+            <div class="bar-row">
+              <div class="bar-label">Claude 1080p (1,560 tok/s)</div>
+              <div class="bar-track"><div id="bar-claude" class="bar-fill claude"></div></div>
+              <div id="val-claude" class="bar-val tabular">6,581,640 tok</div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label">OpenAI 1080p (1,105 tok/s)</div>
+              <div class="bar-track"><div id="bar-openai" class="bar-fill openai"></div></div>
+              <div id="val-openai" class="bar-val tabular">4,661,995 tok</div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label">Gemini 1 FPS (295 tok/s)</div>
+              <div class="bar-track"><div id="bar-gemini" class="bar-fill gemini"></div></div>
+              <div id="val-gemini" class="bar-val tabular">1,244,605 tok</div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label vdr">vdr v0.7.0 (est.)</div>
+              <div class="bar-track"><div id="bar-vdr" class="bar-fill vdr"></div></div>
+              <div id="val-vdr" class="bar-val green tabular">5,676 tok</div>
+            </div>
+          </div>
+
+          <div class="calc-summary">
+            <span id="calc-reduction"><strong>99.5%</strong> vs Gemini · <strong>99.9%</strong> vs OpenAI</span>
+            <span id="calc-saved-oai">~$19.73 saved per pass (at $3/1M input tok)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Visual Proofs -->
+    <section id="proofs">
+      <div class="container">
+        <div class="eyebrow">
+          <span>03 // Visual Proofs</span>
+          <span class="eyebrow-green">Zero cherry-picking</span>
+        </div>
+        <h2>Proof Across Edge Cases</h2>
+        <p class="section-sub">
+          From multi-layer optical illusions to silent Shorts and 70-minute telemetry races.
+        </p>
+
+        <!-- Proof 1: Ghost Font -->
+        <article class="proof-card">
+          <div class="proof-head">
+            <h3>Proof #1 — Multi-Layer Ghost Font Reveal</h3>
+            <span class="proof-meta">--reveal layers · 0 API calls</span>
+          </div>
+          <div class="proof-body">
+            <p>
+              Frontier VLMs fail to read <a href="https://www.mixfont.com/ghost-font" target="_blank" rel="noopener">Mixfont's Ghost Font</a> even on raw frames because every single frame looks like random noise. <code>vdr</code>'s pure-Rust motion-compensated residual engine separates the moving foreground message (<strong><code>ONLY A HUMAN CAN READ THIS</code></strong>) from the static decoy (<strong><code>WRITTEN IN GHOST FONT</code></strong>) locally.
+            </p>
+            <img class="proof-img" src="assets/ghost-font-reveal.png" alt="vdr Ghost Font multi-layer reveal separating moving foreground from static decoy" loading="lazy" />
+          </div>
+        </article>
+
+        <!-- Proof 2: Silent Visual Progression -->
+        <article class="proof-card">
+          <div class="proof-head">
+            <h3>Proof #2 — Silent, No-Text Visual Progression</h3>
+            <span class="proof-meta">6×1 adaptive strip · 774 tok · −93.3%</span>
+          </div>
+          <div class="proof-body">
+            <p>
+              No transcript, no captions, no voiceover. On a 17.9s vertical ASMR cooking Short (<code>608×1080</code>), <code>vdr --whole</code> packs visually distinct moments into a single <code>≤768px</code>-tall horizontal strip so the LLM follows the entire recipe in one low-cost vision call.
+            </p>
+            <img class="proof-img" src="assets/silent-cooking-strip.png" alt="6x1 adaptive horizontal storyboard strip from a silent vertical cooking video" loading="lazy" />
+          </div>
+        </article>
+
+        <!-- Proof 3: 12-Video Benchmark -->
+        <article class="proof-card">
+          <div class="proof-head">
+            <h3>Proof #3 — 12-Video Benchmark (98.46% Reduction)</h3>
+            <span class="proof-meta">7,523.46s (2.09 hr) · 15.8× RT CPU</span>
+          </div>
+          <div class="proof-body">
+            <img class="proof-img" src="assets/token-curve.svg" alt="Token cost scaling curve across 12 real videos" loading="lazy" />
+
+            <div id="bench-table-wrap" class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Video Source</th>
+                    <th>Res</th>
+                    <th>Duration</th>
+                    <th>VDR Total</th>
+                    <th>Gemini 1 FPS</th>
+                    <th>OpenAI 1080p</th>
+                    <th>Savings (vs A / B)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><a href="https://www.youtube.com/watch?v=sbP5Uhx7ebE" target="_blank" rel="noopener">Central Park Road Race*</a></td>
+                    <td>640×360</td>
+                    <td>70m 19s</td>
+                    <td class="green tabular">5,676</td>
+                    <td class="tabular">1,244,686</td>
+                    <td class="tabular">4,662,299</td>
+                    <td class="green tabular">99.54% / 99.88%</td>
+                  </tr>
+                  <tr>
+                    <td><a href="https://www.youtube.com/watch?v=skcqFTi3s_A" target="_blank" rel="noopener">Survival Shelter Build</a></td>
+                    <td>1920×1080</td>
+                    <td>20m 48s</td>
+                    <td class="green tabular">2,581</td>
+                    <td class="tabular">368,051</td>
+                    <td class="tabular">1,378,633</td>
+                    <td class="green tabular">99.30% / 99.81%</td>
+                  </tr>
+                  <tr>
+                    <td><a href="https://www.youtube.com/watch?v=WUvTyaaNkzM" target="_blank" rel="noopener">Essence of Calculus</a></td>
+                    <td>1280×720</td>
+                    <td>17m 04s</td>
+                    <td class="green tabular">1,500</td>
+                    <td class="tabular">302,183</td>
+                    <td class="tabular">1,131,905</td>
+                    <td class="green tabular">99.50% / 99.87%</td>
+                  </tr>
+                  <tr>
+                    <td><a href="https://www.youtube.com/watch?v=86NHFK1RAJ0" target="_blank" rel="noopener">Silent ASMR Cooking (v0.7.0)</a></td>
+                    <td>608×1080</td>
+                    <td>17.9s</td>
+                    <td class="green tabular">1,334</td>
+                    <td class="tabular">5,282</td>
+                    <td class="tabular">19,783</td>
+                    <td class="green tabular">74.7% / 93.3%</td>
+                  </tr>
+                  <tr>
+                    <td><a href="https://www.youtube.com/watch?v=I01ORKkV-C4" target="_blank" rel="noopener">Red Light Dashcam (v0.7.0)</a></td>
+                    <td>608×1080</td>
+                    <td>12.2s</td>
+                    <td class="green tabular">766</td>
+                    <td class="tabular">3,604</td>
+                    <td class="tabular">13,497</td>
+                    <td class="green tabular">78.7% / 94.3%</td>
+                  </tr>
+                  <tr>
+                    <td><a href="https://www.youtube.com/watch?v=goeU8KsBkcE" target="_blank" rel="noopener">Broken Traffic Lights (v0.7.0)</a></td>
+                    <td>608×1080</td>
+                    <td>12.0s</td>
+                    <td class="green tabular">836</td>
+                    <td class="tabular">3,528</td>
+                    <td class="tabular">13,214</td>
+                    <td class="green tabular">76.3% / 93.7%</td>
+                  </tr>
+                  <tr class="extra-row">
+                    <td><a href="https://www.youtube.com/watch?v=5C_HPTJg5ek" target="_blank" rel="noopener">Rust in 100 Seconds</a></td>
+                    <td>1920×1080</td>
+                    <td>148.6s</td>
+                    <td class="tabular">Coding / tiny text</td>
+                    <td class="tabular">43,837</td>
+                    <td class="tabular">164,203</td>
+                    <td class="tabular">Included in total</td>
+                  </tr>
+                  <tr class="extra-row">
+                    <td><a href="https://www.youtube.com/watch?v=Mt1uAzcCxJ0" target="_blank" rel="noopener">Screen Recording Auto-Zoom</a></td>
+                    <td>1920×1080</td>
+                    <td>95.3s</td>
+                    <td class="tabular">Rapid UI / zoom</td>
+                    <td class="tabular">28,114</td>
+                    <td class="tabular">105,307</td>
+                    <td class="tabular">Included in total</td>
+                  </tr>
+                  <tr class="extra-row">
+                    <td><a href="https://www.youtube.com/watch?v=eO19UTm93GQ" target="_blank" rel="noopener">4K Fixed Traffic CCTV</a></td>
+                    <td>3840×2160</td>
+                    <td>47.7s</td>
+                    <td class="tabular">Plate ROI zoom</td>
+                    <td class="tabular">14,072</td>
+                    <td class="tabular">52,709</td>
+                    <td class="tabular">Included in total</td>
+                  </tr>
+                  <tr class="extra-row">
+                    <td><a href="https://www.youtube.com/watch?v=BFvhh5kx6sA" target="_blank" rel="noopener">UAE Tour Sprint On-Bike POV</a></td>
+                    <td>1920×1080</td>
+                    <td>45.1s</td>
+                    <td class="tabular">High motion POV</td>
+                    <td class="tabular">13,305</td>
+                    <td class="tabular">49,836</td>
+                    <td class="tabular">Included in total</td>
+                  </tr>
+                  <tr class="extra-row">
+                    <td><a href="https://www.youtube.com/watch?v=IGQmdoK_ZfY" target="_blank" rel="noopener">Monkey Business Illusion</a></td>
+                    <td>854×480</td>
+                    <td>101.6s</td>
+                    <td class="tabular">Subtle deltas</td>
+                    <td class="tabular">29,972</td>
+                    <td class="tabular">112,268</td>
+                    <td class="tabular">Included in total</td>
+                  </tr>
+                  <tr class="extra-row">
+                    <td><a href="https://www.youtube.com/watch?v=XHfyp-v4ctw" target="_blank" rel="noopener">NIKE Commercial Breakdown</a></td>
+                    <td>1920×960</td>
+                    <td>551.8s</td>
+                    <td class="tabular">Fast-cut pacing</td>
+                    <td class="tabular">162,781</td>
+                    <td class="tabular">609,739</td>
+                    <td class="tabular">Included in total</td>
+                  </tr>
+                  <tr class="total-row">
+                    <td>12-Video Suite Total</td>
+                    <td>—</td>
+                    <td>2.09 hr</td>
+                    <td class="green tabular">34,183</td>
+                    <td class="tabular">2,219,424</td>
+                    <td class="tabular">8,313,439</td>
+                    <td class="green tabular">98.46% / 99.59%</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="table-actions">
+              <p class="footnote">*Case #9 downloaded stream was 640×360; <code>vdr</code> located the final sprint finish and telemetry HUD in 2 inspect calls without scanning the full hour. Baseline B uses standard 1080p 1 FPS vision-API rates (Claude 1,560 tok/s = 11,736,620 total).</p>
+              <button id="toggle-all-videos" class="btn btn-sm" type="button">Show All 12 Benchmark Videos</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Architecture & Use Cases -->
+    <section id="architecture">
+      <div class="container">
+        <div class="eyebrow">
+          <span>04 // Architecture &amp; Use Cases</span>
+          <span>Zero Python · Local FFmpeg Pipe</span>
+        </div>
+        <h2>Two-Stage Pipeline</h2>
+        <p class="section-sub">
+          Stage 1 compresses the entire timeline into compact JSON at 0 vision tokens. Stage 2 crops only the exact frames and regions that require pixel verification.
+        </p>
+
+        <div class="arch-frame">
+          <img src="assets/architecture.svg" alt="Video Delta Reader two-stage architecture diagram" loading="lazy" />
+        </div>
+
+        <div class="use-cases-grid">
+          <div class="uc-card">
+            <div class="uc-index">01 // CODE &amp; UI</div>
+            <h3>Coding Tutorials &amp; Demos</h3>
+            <p>Detects subtle IDE and terminal edits (<code>--detail edge</code>), runs optional local OCR, and crops exact code blocks at native resolution.</p>
+          </div>
+          <div class="uc-card">
+            <div class="uc-index">02 // VISUAL ONLY</div>
+            <h3>Silent Visual Progression</h3>
+            <p>Turns zero-speech videos (cooking, builds, product demos) into pure-visual summaries and paginated <code>3×3</code> storyboards.</p>
+          </div>
+          <div class="uc-card">
+            <div class="uc-index">03 // FORENSICS</div>
+            <h3>Dashcam &amp; CCTV Review</h3>
+            <p>Pinpoints motion events, detects split quadrants automatically, and zooms into license plates or traffic lights via <code>--roi-from-event</code>.</p>
+          </div>
+          <div class="uc-card">
+            <div class="uc-index">04 // LONG-FORM</div>
+            <h3>Sports Telemetry &amp; Podcasts</h3>
+            <p>Indexes 1–3 hour videos in seconds on CPU, jumps straight to the final sprint, and reads HUD watts/speed/HR directly.</p>
+          </div>
+          <div class="uc-card">
+            <div class="uc-index">05 // CREATIVE</div>
+            <h3>Ad &amp; Editing Breakdowns</h3>
+            <p>Maps scene cuts for cut-per-minute pacing analysis and pulls hook shots from opening seconds of Shorts or commercials.</p>
+          </div>
+          <div class="uc-card">
+            <div class="uc-index">06 // TEMPORAL</div>
+            <h3>Optical Illusions &amp; Motion</h3>
+            <p>Separates moving foreground text from static noise or decoy trails (<code>--reveal layers | bg-comp</code>) with zero API calls.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 30-Second Quickstart Tabs -->
+    <section id="quickstart">
+      <div class="container">
+        <div class="eyebrow">
+          <span>05 // 30-Second Quickstart</span>
+          <span class="eyebrow-accent">MCP · CLI · /vdr</span>
+        </div>
+        <h2>Install &amp; Configure</h2>
+        <p class="section-sub">
+          Works with Claude Desktop, Claude Code, Cursor, Antigravity, Codex, or any MCP-compatible agent.
+        </p>
+
+        <div class="tabs" role="tablist" aria-label="Quickstart options">
+          <button class="tab-btn active" type="button" role="tab" data-tab="prompt">AI Agent Prompt</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="mcp">MCP Server</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="slash">/vdr Slash Command</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="cli">Rust CLI</button>
+        </div>
+
+        <div id="tab-prompt" class="tab-panel active" role="tabpanel">
+          <div class="code-header">
+            <span>Paste into Claude Code / Cursor / Antigravity / Codex</span>
+            <button class="btn btn-sm" type="button" data-copy-target="prompt-code">Copy Prompt</button>
+          </div>
+          <pre id="prompt-code" class="code-block">Install and configure Video Delta Reader (vdr) from https://github.com/akeb-ter/video-delta-reader:
+1. Check if `ffmpeg` and `ffprobe` are on PATH (if missing, install via winget on Windows, brew on macOS, or apt on Linux).
+2. Add the MCP server `{ "command": "npx", "args": ["-y", "vdr-mcp"] }` to my MCP config as `vdr`.
+3. Install the `/vdr` slash command from `commands/vdr.md` (or `.claude/commands/vdr.md` for Claude Code) so I can run `/vdr &lt;video_path_or_url&gt; [question]`.
+4. Whenever I ask you to analyze a local video, always call `video_index` first to read the compact JSON timeline, then call `video_inspect` sparingly on specific timestamps/ROIs (use `return_mode: "path"` if you can read local PNG files, or `mode: "whole"` for silent videos).</pre>
+        </div>
+
+        <div id="tab-mcp" class="tab-panel" role="tabpanel">
+          <div class="code-header">
+            <span>claude_desktop_config.json / mcp.json</span>
+            <button class="btn btn-sm" type="button" data-copy-target="mcp-code">Copy JSON</button>
+          </div>
+          <pre id="mcp-code" class="code-block">{
+  "mcpServers": {
+    "vdr": {
+      "command": "npx",
+      "args": ["-y", "vdr-mcp"]
+    }
+  }
+}</pre>
+          <p class="footnote">
+            Exposes strictly 2 stdio tools (local files only): <code>video_index</code> (compact JSON timeline) and <code>video_inspect</code> (ROI crops, collages, <code>mode: "whole"</code>, and <code>reveal: "layers"</code>).
+          </p>
+        </div>
+
+        <div id="tab-slash" class="tab-panel" role="tabpanel">
+          <div class="code-header">
+            <span>Drop commands/vdr.md into your agent commands folder</span>
+            <button class="btn btn-sm" type="button" data-copy-target="slash-code">Copy Examples</button>
+          </div>
+          <pre id="slash-code" class="code-block">/vdr race.mp4 "find the sprint peak and read watts/HR"
+/vdr silent_cooking.mp4 "list every step from visuals only"
+/vdr ghost_font.mp4 "reveal the hidden moving message"</pre>
+        </div>
+
+        <div id="tab-cli" class="tab-panel" role="tabpanel">
+          <div class="code-header">
+            <span>Install via Cargo &amp; run the 2-stage loop</span>
+            <button class="btn btn-sm" type="button" data-copy-target="cli-code">Copy Commands</button>
+          </div>
+          <pre id="cli-code" class="code-block">cargo install video-delta-reader
+vdr doctor
+
+# Stage 1: Zero-vision-token index
+vdr index tutorial.mp4 --detail edge --ocr auto
+
+# Stage 2: Targeted ROI collage, whole silent storyboard, or optical reveal
+vdr inspect tutorial.mp4 --times 12.5,42.5,89.0 --rois "0.5,0.6,0.5,0.4;0,0.2,0.9,0.35;0,0,1,1" --collage
+vdr inspect silent_clip.mp4 --whole --page all
+vdr inspect ghost_font.mp4 --time 0.2 --reveal layers</pre>
+        </div>
+
+        <div class="prereq-note">
+          <strong>Prerequisite:</strong> <code>ffmpeg</code> &amp; <code>ffprobe</code> on <code>PATH</code> —
+          Windows: <code>winget install Gyan.FFmpeg</code> ·
+          macOS: <code>brew install ffmpeg</code> ·
+          Ubuntu/Debian: <code>sudo apt install ffmpeg</code>.
+          Optional local OCR uses WinRT OCR on Windows or <code>tesseract</code> on macOS/Linux.
+        </div>
+      </div>
+    </section>
+
+    <!-- Hosted Cloud Waitlist & CTA -->
+    <section>
+      <div class="container">
+        <div class="cta-band">
+          <div>
+            <div class="eyebrow" style="margin-bottom:0.85rem">
+              <span>Hosted Cloud MCP &amp; B2B</span>
+              <span class="eyebrow-green">Early Access</span>
+            </div>
+            <h2>Need Cloud Ingestion or Custom Video Pipelines?</h2>
+            <p class="section-sub" style="margin-bottom:1.35rem">
+              Join the waitlist for hosted YouTube/Drive/S3 ingestion, GPU Whisper transcription, and persistent multi-video RAG memory — or reach out for custom agency/CCTV pipelines.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="https://tally.so/forms/o9o0Z5/" target="_blank" rel="noopener">Join Waitlist →</a>
+              <a class="btn" href="mailto:akebkel.dev@gmail.com">akebkel.dev@gmail.com</a>
+            </div>
+          </div>
+          <div class="cta-slab">
+            <div class="cta-slab-title">Local &amp; Open Source · MIT</div>
+            <div class="cta-slab-cmd">$ npx -y vdr-mcp</div>
+            <a class="btn" style="background:#070708;border-color:#070708;color:#fff;width:100%" href="https://github.com/akeb-ter/video-delta-reader" target="_blank" rel="noopener">View Repository on GitHub ↗</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>© 2026 akeb-ter · Video Delta Reader (<code>vdr</code> v0.7.0) · MIT License</span>
+      <div class="footer-links">
+        <a href="https://github.com/akeb-ter/video-delta-reader" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.mixfont.com/ghost-font" target="_blank" rel="noopener">Mixfont Ghost Font</a>
+        <a href="https://tally.so/forms/o9o0Z5/" target="_blank" rel="noopener">Waitlist</a>
+        <a href="mailto:akebkel.dev@gmail.com">Contact</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

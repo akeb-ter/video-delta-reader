@@ -4,7 +4,7 @@
   "title": "Video Delta Reader (vdr)",
   "description": "Read 2-hour videos in 98% fewer tokens. Pure-Rust Temporal Delta Compression + Zoom-On-Demand MCP server for local video files.",
   "version": "0.7.0",
-  "websiteUrl": "https://github.com/akeb-ter/video-delta-reader",
+  "websiteUrl": "https://akeb-ter.github.io/video-delta-reader/",
   "repository": {
     "url": "https://github.com/akeb-ter/video-delta-reader",
     "source": "github"
