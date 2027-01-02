@@ -15,6 +15,12 @@
   <a href="https://akeb-ter.github.io/video-delta-reader/"><img src="https://img.shields.io/badge/docs_%26_demo-GitHub_Pages-22C55E?style=flat-square" alt="Docs & Live Demo" /></a>
 </p>
 
+<div align="center">
+
+[![Reviewed by HOL Guard](https://img.shields.io/badge/HOL_Guard%20|%20Video_Delta_Reader_vdr-2E5AAC?logo=shield&logoColor=white)](https://hol.org/guard/extensions/mcp.video-delta-reader)
+
+</div>
+
 Most LLM video tools brute-force visual understanding by dumping 1 FPS frames or huge contact sheets into the context window—burning **millions of vision tokens** on static backgrounds and unreadable downscaled text.
 
 **`vdr`** (`4.07 MB` single Rust binary) replaces brute-force frame dumping with **Temporal Delta Compression + Zoom-On-Demand**:
